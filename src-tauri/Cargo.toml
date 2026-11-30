@@ -1,6 +1,6 @@
 [package]
 name = "smart-rss-reader"
-version = "0.1.0-alpha.6"
+version = "0.1.0-alpha.7"
 license = "CC0-1.0"
 repository = "https://github.com/dylanfesta/RSS-Sci-Jev-Reader"
 description = "Scientific RSS reader with OpenRouter Jev decision ranking (Multi-Platform Tauri v2)"

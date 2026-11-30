@@ -10,5 +10,8 @@ fn main() {
         let code = run_agent_cli_from_args(args);
         std::process::exit(code);
     }
+    #[cfg(all(feature = "desktop", not(test)))]
     smart_rss_reader_lib::run_tauri_app(args.data_dir);
+    #[cfg(not(all(feature = "desktop", not(test))))]
+    eprintln!("SmartRSSReader built in headless CLI mode. Pass a subcommand (e.g. `feeds list`).");
 }

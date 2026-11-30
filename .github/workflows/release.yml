@@ -66,7 +66,7 @@ jobs:
 
       - name: Run Rust unit tests (Linux/Windows/native)
         if: matrix.args == ''
-        run: cargo test --manifest-path src-tauri/Cargo.toml
+        run: cargo test --manifest-path src-tauri/Cargo.toml --no-default-features
 
       - name: Build and upload Tauri release bundles
         uses: tauri-apps/tauri-action@v1

@@ -40,10 +40,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::{Duration, SystemTime};
+use std::time::SystemTime;
+#[cfg(any(test, all(feature = "desktop", not(test))))]
+use std::time::Duration;
+#[cfg(all(feature = "desktop", not(test)))]
 use tauri::Emitter;
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
+
+pub type UiEventCallback = Arc<dyn Fn(&str, Value) + Send + Sync>;
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../src/index.html");
 const EMBEDDED_STYLES_CSS: &str = include_str!("../../src/styles.css");
@@ -78,7 +83,7 @@ pub struct AppState {
     pub crypto: CryptoStore,
     pub workspace: WorkspaceManager,
     pub enricher_endpoints: EnricherEndpoints,
-    pub app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+    pub ui_event_emitter: Arc<RwLock<Option<UiEventCallback>>>,
     pub internal_mutation_depth: Arc<AtomicUsize>,
     pub last_internal_db_sig: Arc<Mutex<Option<(SystemTime, u64)>>>,
     pub refresh_in_progress: Arc<AtomicBool>,
@@ -130,7 +135,7 @@ impl AppState {
             crypto,
             workspace,
             enricher_endpoints: EnricherEndpoints::default(),
-            app_handle: Arc::new(RwLock::new(None)),
+            ui_event_emitter: Arc::new(RwLock::new(None)),
             internal_mutation_depth: Arc::new(AtomicUsize::new(0)),
             last_internal_db_sig: Arc::new(Mutex::new(initial_sig)),
             refresh_in_progress: Arc::new(AtomicBool::new(false)),
@@ -142,9 +147,19 @@ impl AppState {
         })
     }
 
-    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
-        if let Ok(mut g) = self.app_handle.write() {
-            *g = Some(handle);
+    pub fn set_ui_event_emitter<F>(&self, emitter: F)
+    where
+        F: Fn(&str, Value) + Send + Sync + 'static,
+    {
+        if let Ok(mut g) = self.ui_event_emitter.write() {
+            *g = Some(Arc::new(emitter));
+        }
+    }
+
+    pub fn emit_ui_event(&self, event_name: &str, payload: Value) {
+        let cb_opt = self.ui_event_emitter.read().ok().and_then(|g| g.clone());
+        if let Some(cb) = cb_opt {
+            cb(event_name, payload);
         }
     }
 
@@ -192,10 +207,8 @@ impl AppState {
         if let Ok(mut g) = self.refresh_progress.write() {
             *g = progress.clone();
         }
-        if let Ok(g) = self.app_handle.read() {
-            if let Some(ref handle) = *g {
-                let _ = handle.emit("feed-refresh-progress", &progress);
-            }
+        if let Ok(payload) = serde_json::to_value(&progress) {
+            self.emit_ui_event("feed-refresh-progress", payload);
         }
     }
 
@@ -1839,6 +1852,7 @@ async fn fetch_and_parse_feed_with_context(
     .await
 }
 
+#[cfg(all(feature = "desktop", not(test)))]
 #[tauri::command]
 async fn api_dispatch(
     state: tauri::State<'_, AppState>,
@@ -1861,17 +1875,10 @@ async fn api_dispatch(
 #[derive(Clone)]
 pub struct HttpServerState {
     pub app_state: AppState,
-    pub app_handle: Option<tauri::AppHandle>,
 }
 
-pub fn build_axum_router(
-    app_state: AppState,
-    app_handle: Option<tauri::AppHandle>,
-) -> Router {
-    let shared = Arc::new(HttpServerState {
-        app_state,
-        app_handle,
-    });
+pub fn build_axum_router(app_state: AppState) -> Router {
+    let shared = Arc::new(HttpServerState { app_state });
     Router::new()
         .route("/", any(handle_index))
         .route("/static/{*file}", any(handle_static))
@@ -1944,9 +1951,8 @@ async fn handle_api(
         Ok(val) => {
             let is_refresh_route = uri.path().starts_with("/api/feeds/refresh");
             if is_mutation && !is_refresh_route && !st.app_state.is_refreshing_feeds() {
-                if let Some(ref handle) = st.app_handle {
-                    let _ = handle.emit("db-updated", json!({ "source": "http" }));
-                }
+                st.app_state
+                    .emit_ui_event("db-updated", json!({ "source": "http" }));
             }
             (
                 StatusCode::OK,
@@ -1992,6 +1998,7 @@ fn db_files_signature(db_path: &std::path::Path) -> Option<(SystemTime, u64)> {
     }
 }
 
+#[cfg(all(feature = "desktop", not(test)))]
 pub fn run_tauri_app(cli_data_dir: Option<PathBuf>) {
     let app_state = AppState::new(cli_data_dir, true).expect("Failed to initialize AppState");
 
@@ -1999,15 +2006,16 @@ pub fn run_tauri_app(cli_data_dir: Option<PathBuf>) {
         .manage(app_state.clone())
         .invoke_handler(tauri::generate_handler![api_dispatch])
         .setup(move |app| {
-            let handle = app.handle().clone();
-            app_state.set_app_handle(handle.clone());
+            let emit_handle = app.handle().clone();
+            app_state.set_ui_event_emitter(move |event_name, payload| {
+                let _ = emit_handle.emit(event_name, payload);
+            });
             let http_state = app_state.clone();
             let watch_state = app_state.clone();
-            let watch_handle = handle.clone();
 
             // 1. Start loopback HTTP server on 127.0.0.1:8765 so agent HTTP calls & browser access work
             tauri::async_runtime::spawn(async move {
-                let router = build_axum_router(http_state, Some(handle));
+                let router = build_axum_router(http_state);
                 if let Ok(listener) = tokio::net::TcpListener::bind("127.0.0.1:8765").await {
                     let _ = axum::serve(listener, router).await;
                 }
@@ -2020,7 +2028,7 @@ pub fn run_tauri_app(cli_data_dir: Option<PathBuf>) {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
                     let current_sig = db_files_signature(&watch_state.db.get_db_path());
                     if watch_state.should_emit_external_fs_update(current_sig, &mut last_sig) {
-                        let _ = watch_handle.emit("db-updated", json!({ "source": "fs-watcher" }));
+                        watch_state.emit_ui_event("db-updated", json!({ "source": "fs-watcher" }));
                     }
                 }
             });
