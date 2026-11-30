@@ -9,16 +9,19 @@ pub mod skills_provisioner;
 pub mod sqlite_conn;
 pub mod version_manager;
 
-use crate::abstract_enricher::{enrich_entries_missing_abstracts, EnricherEndpoints};
+use crate::abstract_enricher::{
+    count_entries_needing_enrichment, enrich_entries_missing_abstracts,
+    enrich_entries_missing_abstracts_with_progress, EnricherEndpoints,
+};
 use crate::version_manager::APP_VERSION;
 use crate::config_toml::{
     apply_toml_import, export_to_toml_string, preview_toml_import, ImportApplyOptions,
 };
 use crate::crypto_store::{CryptoError, CryptoStore};
-use crate::database::{Database, DEFAULT_ARCHIVE_RETENTION_DAYS};
+use crate::database::{Database, CURRENT_ENRICHER_VERSION, DEFAULT_ARCHIVE_RETENTION_DAYS};
 use crate::jev_client::{
-    evaluate_entry_queries_with_provider, fetch_provider_models, get_provider_spec,
-    list_providers_json, normalize_wire_format, resolve_active_provider_config,
+    build_jev_http_client, evaluate_entry_queries_with_client, fetch_provider_models,
+    get_provider_spec, list_providers_json, normalize_wire_format, resolve_active_provider_config,
     test_single_query_with_provider,
 };
 use crate::rss_service::fetch_and_parse_feed;
@@ -31,16 +34,43 @@ use axum::{
     routing::any,
     Router,
 };
+use serde::Serialize;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::{Duration, SystemTime};
 use tauri::Emitter;
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
 
 const EMBEDDED_INDEX_HTML: &str = include_str!("../../src/index.html");
 const EMBEDDED_STYLES_CSS: &str = include_str!("../../src/styles.css");
 const EMBEDDED_APP_JS: &str = include_str!("../../src/app.js");
+
+const MAX_CONCURRENT_FEED_FETCHES: usize = 6;
+const MAX_CONCURRENT_CLOUD_JEV_EVALS: usize = 4;
+
+#[derive(Debug, Clone, Serialize, Default)]
+pub struct FeedRefreshProgress {
+    pub active: bool,
+    pub cancelled: bool,
+    pub phase: String,
+    pub feeds_total: usize,
+    pub feeds_completed: usize,
+    pub new_entries_found: usize,
+    pub skipped_known: usize,
+    pub abstracts_total: usize,
+    pub abstracts_completed: usize,
+    pub abstracts_enriched: usize,
+    pub jev_total: usize,
+    pub jev_completed: usize,
+    pub overall_completed_units: usize,
+    pub overall_total_units: usize,
+    pub current_item_title: String,
+    pub message: String,
+}
 
 #[derive(Clone)]
 pub struct AppState {
@@ -48,6 +78,41 @@ pub struct AppState {
     pub crypto: CryptoStore,
     pub workspace: WorkspaceManager,
     pub enricher_endpoints: EnricherEndpoints,
+    pub app_handle: Arc<RwLock<Option<tauri::AppHandle>>>,
+    pub internal_mutation_depth: Arc<AtomicUsize>,
+    pub last_internal_db_sig: Arc<Mutex<Option<(SystemTime, u64)>>>,
+    pub refresh_in_progress: Arc<AtomicBool>,
+    pub refresh_cancel: Arc<AtomicBool>,
+    pub refresh_progress: Arc<RwLock<FeedRefreshProgress>>,
+}
+
+pub struct InternalMutationGuard {
+    state: AppState,
+}
+
+impl Drop for InternalMutationGuard {
+    fn drop(&mut self) {
+        self.state.record_internal_db_signature();
+        self.state
+            .internal_mutation_depth
+            .fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub struct RefreshRunGuard {
+    state: AppState,
+}
+
+impl Drop for RefreshRunGuard {
+    fn drop(&mut self) {
+        self.state.record_internal_db_signature();
+        if let Ok(mut g) = self.state.refresh_progress.write() {
+            g.active = false;
+        }
+        self.state
+            .refresh_in_progress
+            .store(false, Ordering::Release);
+    }
 }
 
 impl AppState {
@@ -56,14 +121,104 @@ impl AppState {
             Some(d) => WorkspaceManager::new_for_dir(d),
             None => WorkspaceManager::new(None),
         };
-        let db = Database::new(workspace.get_db_path(), seed_defaults)?;
+        let db_path = workspace.get_db_path();
+        let db = Database::new(&db_path, seed_defaults)?;
         let crypto = CryptoStore::new(workspace.get_secrets_path());
+        let initial_sig = db_files_signature(&db_path);
         Ok(Self {
             db,
             crypto,
             workspace,
             enricher_endpoints: EnricherEndpoints::default(),
+            app_handle: Arc::new(RwLock::new(None)),
+            internal_mutation_depth: Arc::new(AtomicUsize::new(0)),
+            last_internal_db_sig: Arc::new(Mutex::new(initial_sig)),
+            refresh_in_progress: Arc::new(AtomicBool::new(false)),
+            refresh_cancel: Arc::new(AtomicBool::new(false)),
+            refresh_progress: Arc::new(RwLock::new(FeedRefreshProgress {
+                phase: "idle".to_string(),
+                ..Default::default()
+            })),
         })
+    }
+
+    pub fn set_app_handle(&self, handle: tauri::AppHandle) {
+        if let Ok(mut g) = self.app_handle.write() {
+            *g = Some(handle);
+        }
+    }
+
+    pub fn record_internal_db_signature(&self) {
+        let sig = db_files_signature(&self.db.get_db_path());
+        if let Ok(mut g) = self.last_internal_db_sig.lock() {
+            *g = sig;
+        }
+    }
+
+    pub fn begin_internal_mutation(&self) -> InternalMutationGuard {
+        self.internal_mutation_depth.fetch_add(1, Ordering::AcqRel);
+        InternalMutationGuard {
+            state: self.clone(),
+        }
+    }
+
+    pub fn try_begin_refresh(&self) -> Option<RefreshRunGuard> {
+        if self
+            .refresh_in_progress
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.refresh_cancel.store(false, Ordering::Release);
+            Some(RefreshRunGuard {
+                state: self.clone(),
+            })
+        } else {
+            None
+        }
+    }
+
+    pub fn is_refreshing_feeds(&self) -> bool {
+        self.refresh_in_progress.load(Ordering::Acquire)
+    }
+
+    pub fn get_refresh_progress(&self) -> FeedRefreshProgress {
+        self.refresh_progress
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn emit_refresh_progress(&self, progress: FeedRefreshProgress) {
+        if let Ok(mut g) = self.refresh_progress.write() {
+            *g = progress.clone();
+        }
+        if let Ok(g) = self.app_handle.read() {
+            if let Some(ref handle) = *g {
+                let _ = handle.emit("feed-refresh-progress", &progress);
+            }
+        }
+    }
+
+    pub fn should_emit_external_fs_update(
+        &self,
+        current_sig: Option<(SystemTime, u64)>,
+        last_sig: &mut Option<(SystemTime, u64)>,
+    ) -> bool {
+        if self.internal_mutation_depth.load(Ordering::Acquire) > 0
+            || self.refresh_in_progress.load(Ordering::Acquire)
+        {
+            *last_sig = current_sig;
+            return false;
+        }
+        if current_sig == *last_sig {
+            return false;
+        }
+        *last_sig = current_sig;
+        let internal_sig = self.last_internal_db_sig.lock().ok().and_then(|g| *g);
+        if current_sig == internal_sig {
+            return false;
+        }
+        true
     }
 }
 
@@ -597,7 +752,30 @@ pub async fn dispatch_api_request(
         return Ok(parsed);
     }
 
+    if path == "/api/feeds/refresh/progress" && method_upper == "GET" {
+        let prog = state.get_refresh_progress();
+        return Ok(serde_json::to_value(prog).unwrap_or_else(|_| json!({})));
+    }
+
+    if path == "/api/feeds/refresh/cancel" && method_upper == "POST" {
+        state.refresh_cancel.store(true, Ordering::SeqCst);
+        let mut prog = state.get_refresh_progress();
+        if prog.active {
+            prog.cancelled = true;
+            prog.message = "Cancelling after in-flight requests finish…".to_string();
+            state.emit_refresh_progress(prog);
+        }
+        return Ok(json!({
+            "cancelling": true,
+            "active": state.is_refreshing_feeds(),
+        }));
+    }
+
     if path == "/api/feeds/refresh" && method_upper == "POST" {
+        let _refresh_guard = state
+            .try_begin_refresh()
+            .ok_or_else(|| (409, "A feed update is already in progress.".to_string()))?;
+
         let req_feed_id = body_obj.get("feed_id").and_then(|v| v.as_i64());
         let evaluate_unscored_active = body_obj
             .get("evaluate_unscored_active")
@@ -628,36 +806,96 @@ pub async fn dispatch_api_request(
             .unwrap_or(25);
         let provider_cfg = resolve_active_provider_config(&settings);
 
-        let mut feed_errors: Vec<Value> = Vec::new();
-        let mut all_parsed_entries: Vec<Value> = Vec::new();
+        let feeds_total = target_feeds.len();
+        let mut prog = FeedRefreshProgress {
+            active: true,
+            cancelled: false,
+            phase: "fetching_feeds".to_string(),
+            feeds_total,
+            feeds_completed: 0,
+            message: if feeds_total > 0 {
+                format!("Checking {} RSS feed(s) for new papers…", feeds_total)
+            } else {
+                "Checking unscored active papers…".to_string()
+            },
+            ..Default::default()
+        };
+        state.emit_refresh_progress(prog.clone());
 
-        for f in &target_feeds {
-            let fid = f.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-            let furl = f.get("url").and_then(|v| v.as_str()).unwrap_or("");
-            let ftitle = f.get("title").and_then(|v| v.as_str()).unwrap_or("");
-            match fetch_and_parse_feed(
-                furl,
-                Some(fid),
-                Some(ftitle),
-                max_per_feed,
-            )
-            .await
-            {
-                Ok(res) => {
-                    let _ = state.db.mark_feed_fetched(fid, None);
-                    if let Some(arr) = res.get("entries").and_then(|v| v.as_array()) {
-                        all_parsed_entries.extend(arr.iter().cloned());
+        // Stage 1: Fetch enabled RSS feeds concurrently
+        let mut feed_errors: Vec<Value> = Vec::new();
+        let mut feed_fetch_outcomes: Vec<(i64, Option<String>)> = Vec::with_capacity(feeds_total);
+        let mut ordered_feed_entries: Vec<(usize, Vec<Value>)> = Vec::with_capacity(feeds_total);
+
+        if feeds_total > 0 {
+            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FEED_FETCHES));
+            let mut join_set = JoinSet::new();
+
+            for (order_idx, f) in target_feeds.iter().enumerate() {
+                let fid = f.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let furl = f
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ftitle = f
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let sem_cl = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem_cl.acquire_owned().await.ok();
+                    let res =
+                        fetch_and_parse_feed(&furl, Some(fid), Some(&ftitle), max_per_feed).await;
+                    (order_idx, fid, ftitle, res)
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                if state.refresh_cancel.load(Ordering::Relaxed) {
+                    join_set.abort_all();
+                    prog.cancelled = true;
+                    break;
+                }
+                if let Ok((order_idx, fid, ftitle, res)) = joined {
+                    prog.feeds_completed += 1;
+                    prog.current_item_title = ftitle.clone();
+                    prog.message = format!(
+                        "Fetched {} of {} RSS feed(s)…",
+                        prog.feeds_completed, feeds_total
+                    );
+                    state.emit_refresh_progress(prog.clone());
+
+                    match res {
+                        Ok(parsed) => {
+                            feed_fetch_outcomes.push((fid, None));
+                            let entries_vec = parsed
+                                .get("entries")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            ordered_feed_entries.push((order_idx, entries_vec));
+                        }
+                        Err(err_msg) => {
+                            feed_fetch_outcomes.push((fid, Some(err_msg.clone())));
+                            feed_errors.push(json!({
+                                "feed_id": fid,
+                                "title": ftitle,
+                                "error": err_msg,
+                            }));
+                        }
                     }
                 }
-                Err(err_msg) => {
-                    let _ = state.db.mark_feed_fetched(fid, Some(&err_msg));
-                    feed_errors.push(json!({
-                        "feed_id": fid,
-                        "title": ftitle,
-                        "error": err_msg,
-                    }));
-                }
             }
+
+            let _ = state.db.mark_feeds_fetched_bulk(&feed_fetch_outcomes);
+            ordered_feed_entries.sort_by_key(|(idx, _)| *idx);
+        }
+
+        let mut all_parsed_entries: Vec<Value> = Vec::new();
+        for (_idx, batch) in ordered_feed_entries {
+            all_parsed_entries.extend(batch);
         }
 
         let total_parsed = all_parsed_entries.len();
@@ -676,31 +914,21 @@ pub async fn dispatch_api_request(
             unseen_entries.push(item);
         }
 
-        enrich_entries_missing_abstracts(&mut unseen_entries, &state.enricher_endpoints).await;
-
-        let newly_inserted = state
-            .db
-            .insert_new_entries(&unseen_entries)
-            .map_err(|e| (400, e))?;
-        let skipped_known = total_parsed.saturating_sub(newly_inserted.len());
-
         let enabled_queries = state.db.list_queries(true).map_err(|e| (400, e))?;
         let api_key = state
             .crypto
             .get_api_key_for_provider(&provider_cfg.provider_id);
+        let effective_key = if let Some(ref k) = api_key {
+            Some(k.clone())
+        } else if !provider_cfg.requires_key {
+            Some(String::new())
+        } else {
+            None
+        };
 
-        let mut entries_to_evaluate: Vec<(Value, Vec<Value>)> = Vec::new();
-        for entry in &newly_inserted {
-            if !enabled_queries.is_empty() {
-                entries_to_evaluate.push((entry.clone(), enabled_queries.clone()));
-            }
-        }
-
+        // Pre-compute existing unscored active entries if requested so total progress denominator is exact upfront
+        let mut pre_existing_unscored: Vec<(Value, Vec<Value>)> = Vec::new();
         if evaluate_unscored_active && !enabled_queries.is_empty() {
-            let new_ids: std::collections::HashSet<i64> = newly_inserted
-                .iter()
-                .filter_map(|e| e.get("id").and_then(|v| v.as_i64()))
-                .collect();
             let q_map: HashMap<i64, Value> = enabled_queries
                 .iter()
                 .filter_map(|q| {
@@ -715,10 +943,6 @@ pub async fn dispatch_api_request(
                 .get_unscored_active_entries(&q_ids)
                 .map_err(|e| (400, e))?;
             for entry in unscored_active {
-                let eid = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                if new_ids.contains(&eid) {
-                    continue;
-                }
                 let missing_qs: Vec<Value> = entry
                     .get("missing_query_ids")
                     .and_then(|v| v.as_array())
@@ -729,6 +953,174 @@ pub async fn dispatch_api_request(
                     })
                     .unwrap_or_default();
                 if !missing_qs.is_empty() {
+                    pre_existing_unscored.push((entry, missing_qs));
+                }
+            }
+        }
+
+        let discovered_new_count = unseen_entries.len();
+        let skipped_prelim = total_parsed.saturating_sub(discovered_new_count);
+
+        // Also check active entries from prior versions whose stored summary was still an un-enriched standfirst/teaser
+        let legacy_active_all = state
+            .db
+            .get_entries_for_abstract_enrichment(
+                "active",
+                req_feed_id,
+                Some(CURRENT_ENRICHER_VERSION),
+            )
+            .map_err(|e| (400, e))?;
+        let all_legacy_checked_ids: Vec<i64> = legacy_active_all
+            .iter()
+            .filter_map(|e| e.get("id").and_then(|v| v.as_i64()))
+            .collect();
+        let legacy_candidates: Vec<Value> = legacy_active_all
+            .into_iter()
+            .filter(|e| {
+                count_entries_needing_enrichment(std::slice::from_ref(e), &state.enricher_endpoints)
+                    > 0
+            })
+            .collect();
+        let legacy_orig_summaries: Vec<(i64, String)> = legacy_candidates
+            .iter()
+            .map(|e| {
+                (
+                    e.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                    e.get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+
+        let unseen_len = unseen_entries.len();
+        let mut combined_enrichment_batch = unseen_entries;
+        combined_enrichment_batch.extend(legacy_candidates);
+
+        let abstracts_total = if state.refresh_cancel.load(Ordering::Relaxed) {
+            0
+        } else {
+            count_entries_needing_enrichment(&combined_enrichment_batch, &state.enricher_endpoints)
+        };
+        let planned_jev_total = if !enabled_queries.is_empty() && effective_key.is_some() {
+            discovered_new_count + pre_existing_unscored.len()
+        } else {
+            0
+        };
+        let overall_total_units = abstracts_total + planned_jev_total;
+
+        prog.new_entries_found = discovered_new_count;
+        prog.skipped_known = skipped_prelim;
+        prog.abstracts_total = abstracts_total;
+        prog.jev_total = planned_jev_total;
+        prog.overall_total_units = overall_total_units;
+        prog.overall_completed_units = 0;
+
+        // Stage 2: Check & enrich missing/short/standfirst abstracts with live progress
+        let mut abstracts_enriched = 0usize;
+        if abstracts_total > 0 && !state.refresh_cancel.load(Ordering::Relaxed) {
+            prog.phase = "enriching_abstracts".to_string();
+            prog.current_item_title.clear();
+            prog.message = format!(
+                "Checking & enriching abstracts (0 / {})…",
+                abstracts_total
+            );
+            state.emit_refresh_progress(prog.clone());
+
+            let state_for_cb = state.clone();
+            let mut cb_prog = prog.clone();
+            abstracts_enriched = enrich_entries_missing_abstracts_with_progress(
+                &mut combined_enrichment_batch,
+                &state.enricher_endpoints,
+                Some(&state.refresh_cancel),
+                move |done, total, enriched, title| {
+                    cb_prog.abstracts_completed = done;
+                    cb_prog.abstracts_enriched = enriched;
+                    cb_prog.overall_completed_units = done;
+                    cb_prog.current_item_title = title.to_string();
+                    cb_prog.message = format!(
+                        "Checking & enriching abstracts ({} / {})…",
+                        done, total
+                    );
+                    state_for_cb.emit_refresh_progress(cb_prog.clone());
+                },
+            )
+            .await;
+
+            prog.abstracts_completed = state.get_refresh_progress().abstracts_completed;
+            prog.abstracts_enriched = abstracts_enriched;
+            prog.overall_completed_units = prog.abstracts_completed;
+        }
+
+        let enriched_legacy_slice = combined_enrichment_batch.split_off(unseen_len);
+        let unseen_entries = combined_enrichment_batch;
+
+        let mut upgraded_legacy_pairs: Vec<(i64, String)> = Vec::new();
+        for (item, (eid, orig_sum)) in enriched_legacy_slice
+            .iter()
+            .zip(legacy_orig_summaries.iter())
+        {
+            let new_sum = item
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if *eid > 0 && !new_sum.is_empty() && new_sum != *orig_sum {
+                upgraded_legacy_pairs.push((*eid, new_sum));
+            }
+        }
+
+        let repaired_existing_entries = if !state.refresh_cancel.load(Ordering::Relaxed)
+            && (!all_legacy_checked_ids.is_empty() || !upgraded_legacy_pairs.is_empty())
+        {
+            let clear_stale_scores = !enabled_queries.is_empty() && effective_key.is_none();
+            state
+                .db
+                .apply_abstract_enrichment_upgrades(
+                    &all_legacy_checked_ids,
+                    &upgraded_legacy_pairs,
+                    clear_stale_scores,
+                    CURRENT_ENRICHER_VERSION,
+                )
+                .map_err(|e| (400, e))?
+        } else {
+            Vec::new()
+        };
+
+        // Stage 3: Persist new entries in a single SQLite transaction
+        let newly_inserted = if state.refresh_cancel.load(Ordering::Relaxed) && discovered_new_count == 0 {
+            Vec::new()
+        } else {
+            prog.phase = "saving_entries".to_string();
+            state
+                .db
+                .insert_new_entries(&unseen_entries)
+                .map_err(|e| (400, e))?
+        };
+        let skipped_known = total_parsed.saturating_sub(newly_inserted.len());
+        prog.new_entries_found = newly_inserted.len();
+        prog.skipped_known = skipped_known;
+
+        let mut entries_to_evaluate: Vec<(Value, Vec<Value>)> = Vec::new();
+        if !enabled_queries.is_empty() {
+            let mut queued_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            for entry in &newly_inserted {
+                if let Some(eid) = entry.get("id").and_then(|v| v.as_i64()) {
+                    queued_ids.insert(eid);
+                }
+                entries_to_evaluate.push((entry.clone(), enabled_queries.clone()));
+            }
+            // Re-evaluate any pre-existing active entries whose abstract was just repaired from a standfirst!
+            for entry in &repaired_existing_entries {
+                let eid = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                if eid > 0 && queued_ids.insert(eid) {
+                    entries_to_evaluate.push((entry.clone(), enabled_queries.clone()));
+                }
+            }
+            for (entry, missing_qs) in pre_existing_unscored {
+                let eid = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                if !queued_ids.contains(&eid) {
                     entries_to_evaluate.push((entry, missing_qs));
                 }
             }
@@ -737,36 +1129,85 @@ pub async fn dispatch_api_request(
         let mut evaluated_count = 0usize;
         let mut evaluation_errors: Vec<Value> = Vec::new();
 
-        if !entries_to_evaluate.is_empty() && !enabled_queries.is_empty() {
-            let effective_key = if let Some(ref k) = api_key {
-                Some(k.clone())
-            } else if !provider_cfg.requires_key {
-                Some(String::new())
-            } else {
-                None
-            };
-
+        // Stage 4: Concurrent Jev ranking with pooled HTTP client & live progress
+        if !entries_to_evaluate.is_empty()
+            && !enabled_queries.is_empty()
+            && !state.refresh_cancel.load(Ordering::Relaxed)
+        {
             if let Some(ref key_str) = effective_key {
+                let actual_jev_total = entries_to_evaluate.len();
+                prog.jev_total = actual_jev_total;
+                prog.overall_total_units = prog.abstracts_completed + actual_jev_total;
+                prog.phase = "scoring_jev".to_string();
+                prog.current_item_title.clear();
+                prog.message = format!(
+                    "Ranking papers with Jev (0 / {})…",
+                    actual_jev_total
+                );
+                state.emit_refresh_progress(prog.clone());
+
+                let jev_client =
+                    build_jev_http_client(&provider_cfg).map_err(|e| (400, e))?;
+                let jev_concurrency = if provider_cfg.provider_id == "local-decider" {
+                    1usize
+                } else {
+                    MAX_CONCURRENT_CLOUD_JEV_EVALS
+                };
+                let sem = Arc::new(Semaphore::new(jev_concurrency));
+                let shared_cfg = Arc::new(provider_cfg.clone());
+                let shared_key = Arc::new(key_str.clone());
+                let mut join_set = JoinSet::new();
+
                 for (entry_obj, qs) in entries_to_evaluate {
-                    let eid = entry_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                    let etitle = entry_obj
-                        .get("title")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string();
-                    match evaluate_entry_queries_with_provider(
-                        &entry_obj,
-                        &qs,
-                        key_str,
-                        &provider_cfg,
-                    )
-                    .await
-                    {
+                    if state.refresh_cancel.load(Ordering::Relaxed) {
+                        prog.cancelled = true;
+                        break;
+                    }
+                    let sem_cl = Arc::clone(&sem);
+                    let cli = jev_client.clone();
+                    let cfg_cl = Arc::clone(&shared_cfg);
+                    let key_cl = Arc::clone(&shared_key);
+                    let cancel_cl = Arc::clone(&state.refresh_cancel);
+                    join_set.spawn(async move {
+                        let Ok(_permit) = sem_cl.acquire_owned().await else {
+                            return None;
+                        };
+                        if cancel_cl.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let eid = entry_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let etitle = entry_obj
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let res = evaluate_entry_queries_with_client(
+                            &cli,
+                            &entry_obj,
+                            &qs,
+                            &key_cl,
+                            &cfg_cl,
+                        )
+                        .await;
+                        Some((eid, etitle, res))
+                    });
+                }
+
+                while let Some(joined) = join_set.join_next().await {
+                    if state.refresh_cancel.load(Ordering::Relaxed) {
+                        prog.cancelled = true;
+                        join_set.abort_all();
+                        break;
+                    }
+                    let Ok(Some((eid, etitle, eval_res))) = joined else {
+                        continue;
+                    };
+                    match eval_res {
                         Ok(scores) => {
                             if let Err(e) = state.db.save_entry_scores(eid, &scores) {
                                 evaluation_errors.push(json!({
                                     "entry_id": eid,
-                                    "title": etitle,
+                                    "title": etitle.clone(),
                                     "error": e,
                                 }));
                             } else {
@@ -776,18 +1217,26 @@ pub async fn dispatch_api_request(
                         Err(e) => {
                             evaluation_errors.push(json!({
                                 "entry_id": eid,
-                                "title": etitle,
+                                "title": etitle.clone(),
                                 "error": e,
                             }));
                         }
                     }
+                    prog.jev_completed += 1;
+                    prog.overall_completed_units = prog.abstracts_completed + prog.jev_completed;
+                    prog.current_item_title = etitle;
+                    prog.message = format!(
+                        "Ranking papers with Jev ({} / {})…",
+                        prog.jev_completed, actual_jev_total
+                    );
+                    state.emit_refresh_progress(prog.clone());
                 }
             } else {
                 evaluation_errors.push(json!({
                     "entry_id": Value::Null,
                     "title": "API Key Locked",
                     "error": format!(
-                        "Fetched {} new entries, but the {} API key is locked. Unlock your API key and click 'Score Unscored Active Entries' to rank them.",
+                        "Fetched {} new entries, but the {} API key is locked. Unlock your API key and click 'Score Unscored Active' to rank them.",
                         newly_inserted.len(),
                         provider_cfg.provider_name
                     ),
@@ -795,15 +1244,40 @@ pub async fn dispatch_api_request(
             }
         }
 
+        let was_cancelled = state.refresh_cancel.load(Ordering::Relaxed);
+        prog.cancelled = was_cancelled;
+        prog.active = false;
+        prog.phase = "done".to_string();
+        if !was_cancelled {
+            prog.overall_completed_units = prog.overall_total_units;
+        }
+        prog.current_item_title.clear();
+        prog.message = if was_cancelled {
+            format!(
+                "Update cancelled ({} new saved, {} ranked).",
+                newly_inserted.len(),
+                evaluated_count
+            )
+        } else {
+            format!(
+                "Complete: {} new entries, {} ranked by Jev.",
+                newly_inserted.len(),
+                evaluated_count
+            )
+        };
+        state.emit_refresh_progress(prog);
+
         let counts = state.db.get_counts().map_err(|e| (400, e))?;
         return Ok(json!({
-            "feeds_fetched": target_feeds.len(),
+            "feeds_fetched": feeds_total,
             "feed_errors": feed_errors,
             "total_parsed": total_parsed,
             "skipped_known": skipped_known,
             "newly_inserted": newly_inserted.len(),
+            "abstracts_enriched": abstracts_enriched,
             "entries_evaluated": evaluated_count,
             "evaluation_errors": evaluation_errors,
+            "cancelled": was_cancelled,
             "counts": counts,
         }));
     }
@@ -998,14 +1472,9 @@ pub async fn dispatch_api_request(
             .map(|s| s.as_str())
             .filter(|s| !s.is_empty());
 
-        let entries = state
+        let (entries, counts, feed_stats) = state
             .db
-            .list_entries_filtered(status, feed_ids.as_deref(), search)
-            .map_err(|e| (400, e))?;
-        let counts = state.db.get_counts().map_err(|e| (400, e))?;
-        let feed_stats = state
-            .db
-            .get_feed_relevance_stats(status)
+            .list_entries_page_bundle(status, feed_ids.as_deref(), search)
             .map_err(|e| (400, e))?;
         return Ok(json!({
             "entries": entries,
@@ -1020,11 +1489,10 @@ pub async fn dispatch_api_request(
             .and_then(|v| v.as_array())
             .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
             .unwrap_or_default();
-        let count = state
+        let (count, counts) = state
             .db
-            .archive_entries_bulk(&entry_ids)
+            .archive_entries_bulk_with_counts(&entry_ids)
             .map_err(|e| (400, e))?;
-        let counts = state.db.get_counts().map_err(|e| (400, e))?;
         return Ok(json!({
             "archived_count": count,
             "counts": counts,
@@ -1040,17 +1508,73 @@ pub async fn dispatch_api_request(
         }));
     }
 
+    if path == "/api/entries/enrich-abstracts" && method_upper == "POST" {
+        let status = body_obj
+            .get("status")
+            .and_then(|v| v.as_str())
+            .unwrap_or("active");
+        let feed_id = body_obj.get("feed_id").and_then(|v| v.as_i64());
+        let mut batch = state
+            .db
+            .get_entries_for_abstract_enrichment(status, feed_id, None)
+            .map_err(|e| (400, e))?;
+        let orig_map: Vec<(i64, String)> = batch
+            .iter()
+            .map(|e| {
+                (
+                    e.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                    e.get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        let checked_candidates =
+            count_entries_needing_enrichment(&batch, &state.enricher_endpoints);
+        let enriched_count =
+            enrich_entries_missing_abstracts(&mut batch, &state.enricher_endpoints).await;
+        let mut upgraded_pairs: Vec<(i64, String)> = Vec::new();
+        let mut checked_ids: Vec<i64> = Vec::with_capacity(orig_map.len());
+        for (item, (eid, orig_sum)) in batch.iter().zip(orig_map.iter()) {
+            if *eid > 0 {
+                checked_ids.push(*eid);
+            }
+            let new_sum = item
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if *eid > 0 && !new_sum.is_empty() && new_sum != *orig_sum {
+                upgraded_pairs.push((*eid, new_sum));
+            }
+        }
+        state
+            .db
+            .apply_abstract_enrichment_upgrades(
+                &checked_ids,
+                &upgraded_pairs,
+                false,
+                CURRENT_ENRICHER_VERSION,
+            )
+            .map_err(|e| (400, e))?;
+        return Ok(json!({
+            "checked_candidates": checked_candidates,
+            "enriched_count": enriched_count,
+            "updated_entry_ids": upgraded_pairs.iter().map(|(id, _)| *id).collect::<Vec<i64>>(),
+        }));
+    }
+
     if let Some(rest) = path.strip_prefix("/api/entries/") {
         if let Some(id_str) = rest.strip_suffix("/archive") {
             if method_upper == "POST" {
                 if let Ok(entry_id) = id_str.parse::<i64>() {
                     let updated = state
                         .db
-                        .set_entry_status(entry_id, "archived")
+                        .set_entry_status_with_counts(entry_id, "archived")
                         .map_err(|e| (400, e))?;
                     match updated {
-                        Some(entry) => {
-                            let counts = state.db.get_counts().map_err(|e| (400, e))?;
+                        Some((entry, counts)) => {
                             return Ok(json!({ "entry": entry, "counts": counts }));
                         }
                         None => return Err((404, "Entry not found.".to_string())),
@@ -1062,11 +1586,10 @@ pub async fn dispatch_api_request(
                 if let Ok(entry_id) = id_str.parse::<i64>() {
                     let updated = state
                         .db
-                        .set_entry_status(entry_id, "active")
+                        .set_entry_status_with_counts(entry_id, "active")
                         .map_err(|e| (400, e))?;
                     match updated {
-                        Some(entry) => {
-                            let counts = state.db.get_counts().map_err(|e| (400, e))?;
+                        Some((entry, counts)) => {
                             return Ok(json!({ "entry": entry, "counts": counts }));
                         }
                         None => return Err((404, "Entry not found.".to_string())),
@@ -1323,6 +1846,12 @@ async fn api_dispatch(
     path: String,
     body: Option<Value>,
 ) -> Result<Value, String> {
+    let is_mutation = !method.trim().eq_ignore_ascii_case("GET");
+    let _mutation_guard = if is_mutation {
+        Some(state.begin_internal_mutation())
+    } else {
+        None
+    };
     match dispatch_api_request(&state, &method, &path, body).await {
         Ok(val) => Ok(val),
         Err((_code, detail)) => Err(detail),
@@ -1401,9 +1930,20 @@ async fn handle_api(
         serde_json::from_slice(&body_bytes).ok()
     };
 
-    match dispatch_api_request(&st.app_state, method.as_str(), &full_path, body_val).await {
+    let is_mutation = method != Method::GET;
+    let mutation_guard = if is_mutation {
+        Some(st.app_state.begin_internal_mutation())
+    } else {
+        None
+    };
+
+    let result = dispatch_api_request(&st.app_state, method.as_str(), &full_path, body_val).await;
+    drop(mutation_guard);
+
+    match result {
         Ok(val) => {
-            if method != Method::GET {
+            let is_refresh_route = uri.path().starts_with("/api/feeds/refresh");
+            if is_mutation && !is_refresh_route && !st.app_state.is_refreshing_feeds() {
                 if let Some(ref handle) = st.app_handle {
                     let _ = handle.emit("db-updated", json!({ "source": "http" }));
                 }
@@ -1460,6 +2000,7 @@ pub fn run_tauri_app(cli_data_dir: Option<PathBuf>) {
         .invoke_handler(tauri::generate_handler![api_dispatch])
         .setup(move |app| {
             let handle = app.handle().clone();
+            app_state.set_app_handle(handle.clone());
             let http_state = app_state.clone();
             let watch_state = app_state.clone();
             let watch_handle = handle.clone();
@@ -1472,14 +2013,13 @@ pub fn run_tauri_app(cli_data_dir: Option<PathBuf>) {
                 }
             });
 
-            // 2. Watch SQLite DB + WAL modification timestamps so CLI skills (`./smart-rss ...`) update the UI live
+            // 2. Watch SQLite DB + WAL modification timestamps so external CLI skills (`./smart-rss ...`) update the UI live
             tauri::async_runtime::spawn(async move {
                 let mut last_sig = db_files_signature(&watch_state.db.get_db_path());
                 loop {
                     tokio::time::sleep(Duration::from_millis(1200)).await;
                     let current_sig = db_files_signature(&watch_state.db.get_db_path());
-                    if current_sig != last_sig {
-                        last_sig = current_sig;
+                    if watch_state.should_emit_external_fs_update(current_sig, &mut last_sig) {
                         let _ = watch_handle.emit("db-updated", json!({ "source": "fs-watcher" }));
                     }
                 }
@@ -1495,7 +2035,9 @@ pub fn run_tauri_app(cli_data_dir: Option<PathBuf>) {
 mod tests {
     use super::*;
     use crate::agent_cli::{execute_cli_resource, AgentAPI, CliArgs};
-    use crate::jev_client::{build_question_spec, normalize_jev_answer};
+    use crate::jev_client::{
+        build_question_spec, evaluate_entry_queries_with_provider, normalize_jev_answer,
+    };
     use crate::rss_service::parse_feed_content;
     use chrono::{Duration as ChronoDuration, Utc};
     use clap::Parser;
@@ -3412,6 +3954,7 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
             arxiv_api_url: format!("http://{}/arxiv", addr),
             crossref_api_url: format!("http://{}/crossref", addr),
             openalex_api_url: format!("http://{}/openalex", addr),
+            pubmed_api_url: format!("http://{}/pubmed", addr),
             europepmc_api_url: format!("http://{}/europepmc", addr),
             semanticscholar_api_url: format!("http://{}/s2", addr),
             allow_local_or_example_urls: true,
@@ -3705,6 +4248,547 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
             crypto_after.get_api_key_for_provider("nanogpt").as_deref(),
             Some("nk-alpha1-secret-777")
         );
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[test]
+    fn test_archive_and_bulk_archive_single_pass_stats_and_counts() {
+        let base_path = create_temp_dir("single_pass_stats");
+        let db = Database::new(base_path.join("smart_rss.db"), false).unwrap();
+
+        let f1 = db
+            .create_feed("Journal Alpha", "https://example.org/a.rss", "Neuro", true)
+            .unwrap();
+        let f2 = db
+            .create_feed("Journal Beta", "https://example.org/b.rss", "Physics", true)
+            .unwrap();
+        let fid1 = f1["id"].as_i64().unwrap();
+        let fid2 = f2["id"].as_i64().unwrap();
+
+        let q1 = db
+            .create_query(
+                "Core Relevance",
+                "noul",
+                "Is this relevant?",
+                &json!({"true": "Yes", "false": "No"}),
+                2.0,
+                true,
+            )
+            .unwrap();
+        let qid1 = q1["id"].as_i64().unwrap();
+
+        let inserted = db
+            .insert_new_entries(&[
+                json!({
+                    "entry_uid": "u_a1",
+                    "feed_id": fid1,
+                    "journal_title": "Journal Alpha",
+                    "title": "Alpha Paper One",
+                    "link": "https://example.org/a1",
+                    "authors": "A. One",
+                    "published_at": "2026-11-28 10:00 UTC",
+                    "summary": "Full abstract text for paper one."
+                }),
+                json!({
+                    "entry_uid": "u_a2",
+                    "feed_id": fid1,
+                    "journal_title": "Journal Alpha",
+                    "title": "Alpha Paper Two",
+                    "link": "https://example.org/a2",
+                    "authors": "A. Two",
+                    "published_at": "2026-11-28 09:00 UTC",
+                    "summary": "Full abstract text for paper two."
+                }),
+                json!({
+                    "entry_uid": "u_b1",
+                    "feed_id": fid2,
+                    "journal_title": "Journal Beta",
+                    "title": "Beta Paper One",
+                    "link": "https://example.org/b1",
+                    "authors": "B. One",
+                    "published_at": "2026-11-28 08:00 UTC",
+                    "summary": "Full abstract text for beta paper."
+                }),
+            ])
+            .unwrap();
+
+        let id1 = inserted[0]["id"].as_i64().unwrap();
+        let id2 = inserted[1]["id"].as_i64().unwrap();
+        let id3 = inserted[2]["id"].as_i64().unwrap();
+
+        let mut s1 = HashMap::new();
+        s1.insert(qid1, json!({"normalized_score": 0.90}));
+        db.save_entry_scores(id1, &s1).unwrap();
+
+        let mut s2 = HashMap::new();
+        s2.insert(qid1, json!({"normalized_score": 0.20}));
+        db.save_entry_scores(id2, &s2).unwrap();
+
+        // Unfiltered bundle computes stats in memory; filtered bundle computes stats via SQL — both must match!
+        let (all_entries, counts_all, stats_unfiltered) =
+            db.list_entries_page_bundle("active", None, None).unwrap();
+        assert_eq!(all_entries.len(), 3);
+        assert_eq!(counts_all["active_entries"], 3);
+        assert_eq!(counts_all["archived_entries"], 0);
+
+        let (filtered_entries, _counts_filt, stats_filtered) = db
+            .list_entries_page_bundle("active", Some(&[fid1]), Some("One"))
+            .unwrap();
+        assert_eq!(filtered_entries.len(), 1);
+        assert_eq!(stats_unfiltered, stats_filtered);
+        assert_eq!(stats_unfiltered[&fid1.to_string()]["total"], 2);
+        assert_eq!(stats_unfiltered[&fid2.to_string()]["total"], 1);
+
+        // Single-entry archive with counts on one connection
+        let (arch_entry, counts_after_one) = db
+            .set_entry_status_with_counts(id2, "archived")
+            .unwrap()
+            .unwrap();
+        assert_eq!(arch_entry["status"], "archived");
+        assert_eq!(counts_after_one["active_entries"], 2);
+        assert_eq!(counts_after_one["archived_entries"], 1);
+
+        // Bulk archive with counts on one connection
+        let (bulk_cnt, counts_after_bulk) =
+            db.archive_entries_bulk_with_counts(&[id1, id3]).unwrap();
+        assert_eq!(bulk_cnt, 2);
+        assert_eq!(counts_after_bulk["active_entries"], 0);
+        assert_eq!(counts_after_bulk["archived_entries"], 3);
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[test]
+    fn test_internal_mutation_suppresses_self_watcher_signature() {
+        let base_path = create_temp_dir("watcher_echo_guard");
+        let state = AppState::new(Some(base_path.join("data")), true).unwrap();
+        let db_path = state.db.get_db_path();
+
+        let mut watcher_last_sig = db_files_signature(&db_path);
+        assert!(
+            !state.should_emit_external_fs_update(db_files_signature(&db_path), &mut watcher_last_sig)
+        );
+
+        // 1. Internal UI mutation (wrapped with begin_internal_mutation) MUST NOT trigger fs-watcher echo
+        {
+            let _guard = state.begin_internal_mutation();
+            state
+                .db
+                .insert_new_entries(&[json!({
+                    "entry_uid": "internal_write_1",
+                    "title": "Internal Paper",
+                    "summary": "Written via UI IPC"
+                })])
+                .unwrap();
+        }
+        let sig_after_internal = db_files_signature(&db_path);
+        assert!(
+            !state.should_emit_external_fs_update(sig_after_internal, &mut watcher_last_sig),
+            "Internal mutation must not emit a self-triggered db-updated watcher event"
+        );
+
+        // 2. External CLI mutation (separate Database handle without internal guard) MUST trigger fs-watcher!
+        std::thread::sleep(Duration::from_millis(15));
+        let external_db = Database::new(&db_path, false).unwrap();
+        external_db
+            .insert_new_entries(&[json!({
+                "entry_uid": "external_cli_write_2",
+                "title": "External CLI Paper",
+                "summary": "Written via ./smart-rss CLI"
+            })])
+            .unwrap();
+        let sig_after_external = db_files_signature(&db_path);
+        assert!(
+            state.should_emit_external_fs_update(sig_after_external, &mut watcher_last_sig),
+            "External CLI write must emit db-updated for live sync"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_feed_refresh_concurrent_progress_and_cancellation() {
+        use axum::{
+            extract::Path as AxumPath,
+            http::StatusCode,
+            response::IntoResponse,
+            routing::{get, post},
+            Json, Router,
+        };
+
+        let feed_a_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Feed Alpha</title>
+  <item>
+    <guid>doi:10.1038/s41586-026-77701-1</guid>
+    <title>Cortical Attractor Dynamics in Working Memory</title>
+    <link>https://www.nature.com/articles/s41586-026-77701-1</link>
+    <description>Short teaser sentence needing enrichment.</description>
+  </item>
+  <item>
+    <guid>doi:10.1038/s41586-026-77702-2</guid>
+    <title>Topological Superconductivity in Moire Bilayers</title>
+    <link>https://www.nature.com/articles/s41586-026-77702-2</link>
+    <description>Understanding topological pairing across correlated two-dimensional moire heterostructures remains a central goal of condensed matter physics. Here we perform millikelvin scanning tunneling spectroscopy and nonlocal transport measurements across twisted transition-metal dichalcogenide bilayers. We observe zero-bias conductance peaks localized at domain boundaries alongside quantized thermal Hall plateaus that persist up to 1.8 Kelvin. Together these measurements establish an experimental platform for gate-tunable topological superconductivity.</description>
+  </item>
+</channel></rss>"#;
+
+        let feed_b_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Feed Beta</title>
+  <item>
+    <guid>doi:10.1126/science.adq8888</guid>
+    <title>Cryo-EM Atlas of Synaptic Vesicle Fusion Intermediates</title>
+    <link>https://www.science.org/doi/abs/10.1126/science.adq8888</link>
+    <description>Understanding millisecond neurotransmitter release requires resolving transient membrane intermediates during synaptic vesicle exocytosis. Using time-resolved cryo-electron tomography coupled with optogenetic stimulation of intact hippocampal boutons, we capture six distinct SNARE-complex conformations spanning docking, hemifusion, and pore dilation. Subtomogram averaging at 3.4 angstrom resolution reveals how synaptotagmin C2B loops remodel local lipid curvature immediately prior to fusion pore opening. These structures unify kinetic and structural models of regulated exocytosis.</description>
+  </item>
+</channel></rss>"#;
+
+        let crossref_full_abstract = "<jats:p>Persistent neural activity and synaptic facilitation jointly support working memory across prefrontal circuits. By recording simultaneously from 6,500 neurons across primate dorsolateral prefrontal cortex during variable-delay spatial tasks, we show that population trajectories settle onto low-dimensional ring attractors stabilized by short-term synaptic plasticity. Targeted optogenetic perturbations shift behavioral reports predictably along the attractor manifold while preserving trial-to-trial precision. Our findings reconcile attractor and activity-silent theories of working memory.</jats:p>";
+
+        let mock_app = Router::new()
+            .route("/feed-a.rss", get(move || async move { feed_a_xml }))
+            .route("/feed-b.rss", get(move || async move { feed_b_xml }))
+            .route(
+                "/crossref/works/{*doi}",
+                get(move |AxumPath(doi): AxumPath<String>| async move {
+                    if doi == "10.1038/s41586-026-77701-1" {
+                        (
+                            StatusCode::OK,
+                            Json(json!({
+                                "message": {
+                                    "DOI": doi,
+                                    "abstract": crossref_full_abstract
+                                }
+                            })),
+                        )
+                            .into_response()
+                    } else {
+                        (StatusCode::NOT_FOUND, Json(json!({}))).into_response()
+                    }
+                }),
+            )
+            .route(
+                "/jev/v1/decisions",
+                post(|Json(body): Json<Value>| async move {
+                    tokio::time::sleep(Duration::from_millis(25)).await;
+                    let qs = body["questions"].as_object().unwrap();
+                    let mut answers = serde_json::Map::new();
+                    for k in qs.keys() {
+                        answers.insert(
+                            k.clone(),
+                            json!({ "type": "noul", "noul": 0.88, "confidence": 0.92 }),
+                        );
+                    }
+                    Json(json!({ "model": "typesafe/jev-1.14", "answers": answers }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let base_path = create_temp_dir("refresh_progress");
+        let mut state = AppState::new(Some(base_path.join("data")), false).unwrap();
+        state.enricher_endpoints = EnricherEndpoints {
+            arxiv_api_url: format!("http://{}/unused", addr),
+            crossref_api_url: format!("http://{}/crossref", addr),
+            openalex_api_url: format!("http://{}/unused", addr),
+            pubmed_api_url: format!("http://{}/unused", addr),
+            europepmc_api_url: format!("http://{}/unused", addr),
+            semanticscholar_api_url: format!("http://{}/unused", addr),
+            allow_local_or_example_urls: true,
+        };
+
+        dispatch_api_request(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(json!({
+                "ai_provider": "custom",
+                "provider_api_url": format!("http://{}/jev/v1/decisions", addr),
+                "jev_model": "typesafe/jev-1.14"
+            })),
+        )
+        .await
+        .unwrap();
+
+        state
+            .db
+            .create_query(
+                "Neuro & Biophysics",
+                "noul",
+                "Is this neuroscience or biophysics?",
+                &json!({"true": "Yes", "false": "No"}),
+                1.5,
+                true,
+            )
+            .unwrap();
+
+        state
+            .db
+            .create_feed(
+                "Feed Alpha",
+                &format!("http://{}/feed-a.rss", addr),
+                "Neuro",
+                true,
+            )
+            .unwrap();
+        state
+            .db
+            .create_feed(
+                "Feed Beta",
+                &format!("http://{}/feed-b.rss", addr),
+                "Bio",
+                true,
+            )
+            .unwrap();
+
+        let res = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/feeds/refresh",
+            Some(json!({ "evaluate_unscored_active": false })),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(res["feeds_fetched"], 2);
+        assert_eq!(res["newly_inserted"], 3);
+        assert_eq!(res["abstracts_enriched"], 1);
+        assert_eq!(res["entries_evaluated"], 3);
+        assert_eq!(res["cancelled"], false);
+
+        // Progress endpoint reflects completed run
+        let final_prog = dispatch_api_request(&state, "GET", "/api/feeds/refresh/progress", None)
+            .await
+            .unwrap();
+        assert_eq!(final_prog["active"], false);
+        assert_eq!(final_prog["phase"], "done");
+        assert_eq!(final_prog["feeds_total"], 2);
+        assert_eq!(final_prog["feeds_completed"], 2);
+        assert_eq!(final_prog["new_entries_found"], 3);
+        assert_eq!(final_prog["abstracts_total"], 1);
+        assert_eq!(final_prog["abstracts_completed"], 1);
+        assert_eq!(final_prog["abstracts_enriched"], 1);
+        assert_eq!(final_prog["jev_total"], 3);
+        assert_eq!(final_prog["jev_completed"], 3);
+        assert_eq!(final_prog["overall_completed_units"], 4);
+        assert_eq!(final_prog["overall_total_units"], 4);
+
+        // Verify cancel endpoint sets cancellation flag cleanly
+        let cancel_res =
+            dispatch_api_request(&state, "POST", "/api/feeds/refresh/cancel", None)
+                .await
+                .unwrap();
+        assert_eq!(cancel_res["cancelling"], true);
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_rdf_multi_dc_creator_and_legacy_standfirst_auto_repair_on_refresh() {
+        use axum::{
+            http::{header, StatusCode},
+            response::IntoResponse,
+            routing::{get, post},
+            Json, Router,
+        };
+
+        // 1. Verify Nature RDF RSS 1.0 with 4 <dc:creator> tags parses all 4 authors
+        let nature_rdf = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rdf:RDF xmlns:rdf="http://www.w3.org/1999/02/22-rdf-syntax-ns#"
+         xmlns="http://purl.org/rss/1.0/"
+         xmlns:content="http://purl.org/rss/1.0/modules/content/"
+         xmlns:dc="http://purl.org/dc/elements/1.1/"
+         xmlns:prism="http://prismstandard.org/namespaces/basic/2.0/">
+  <channel rdf:about="https://www.nature.com/nrn.rss">
+    <title>Nature Reviews Neuroscience</title>
+    <description>Nature Reviews Neuroscience</description>
+  </channel>
+  <item rdf:about="https://www.nature.com/articles/s41583-026-01100-x">
+    <title><![CDATA[The what, how and where of statistical learning: a neurocognitive synthesis]]></title>
+    <link>https://www.nature.com/articles/s41583-026-01100-x</link>
+    <content:encoded><![CDATA[<p>Nature Reviews Neuroscience, Published online: 25 November 2026; <a href="https://www.nature.com/articles/s41583-026-01100-x">doi:10.1038/s41583-026-01100-x</a></p>The capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Conway et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits.]]></content:encoded>
+    <dc:creator>Christopher M. Conway</dc:creator>
+    <dc:creator>Karolina Janacsek</dc:creator>
+    <dc:creator>Joshua Buffington</dc:creator>
+    <dc:creator>Michael T. Ullman</dc:creator>
+    <dc:date>2026-11-25</dc:date>
+    <prism:doi>10.1038/s41583-026-01100-x</prism:doi>
+  </item>
+</rdf:RDF>"#;
+
+        let parsed = parse_feed_content(
+            nature_rdf.as_bytes(),
+            "https://www.nature.com/nrn.rss",
+            Some(1),
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(
+            parsed["entries"][0]["authors"],
+            "Christopher M. Conway, Karolina Janacsek, Joshua Buffington, Michael T. Ullman"
+        );
+
+        // 2. Simulate an existing pre-upgrade DB entry (`abstract_enriched_ver = 0`) stuck with the Nature standfirst
+        //    and verify `/api/feeds/refresh` repairs its abstract from HTML AND re-scores it with Jev!
+        let article_html = r#"<!DOCTYPE html><html><body>
+          <div id="Abs1-content"><p>The ability to learn environmental regularities — statistical learning — is crucial for language, cognition and behaviour. Despite decades of research, fundamental questions remain about what statistical learning is, how the mind supports it and where in the brain it is implemented. We address these questions with a framework based on Marr’s levels of analysis. At the ‘what’ level, we suggest that statistical learning is best defined in terms of its goal: to learn latent structure in the input across repeated exposures.</p></div>
+        </body></html>"#;
+
+        let last_jev_abstract = Arc::new(Mutex::new(String::new()));
+        let last_jev_clone = Arc::clone(&last_jev_abstract);
+
+        let mock_app = Router::new()
+            .route(
+                "/empty.rss",
+                get(|| async {
+                    r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Empty</title></channel></rss>"#
+                }),
+            )
+            .route(
+                "/articles/s41583-026-01100-x",
+                get(move || async move {
+                    (
+                        StatusCode::OK,
+                        [(header::CONTENT_TYPE, "text/html; charset=utf-8")],
+                        article_html,
+                    )
+                        .into_response()
+                }),
+            )
+            .route(
+                "/unused/{*any}",
+                get(|| async { (StatusCode::NOT_FOUND, Json(json!({}))) }),
+            )
+            .route(
+                "/jev/v1/decisions",
+                post(move |Json(body): Json<Value>| {
+                    let seen = Arc::clone(&last_jev_clone);
+                    async move {
+                        let abs = body["state"]["abstract"].as_str().unwrap_or("").to_string();
+                        *seen.lock().unwrap() = abs;
+                        let qs = body["questions"].as_object().unwrap();
+                        let mut answers = serde_json::Map::new();
+                        for k in qs.keys() {
+                            answers.insert(
+                                k.clone(),
+                                json!({ "type": "noul", "noul": 0.94, "confidence": 0.96 }),
+                            );
+                        }
+                        Json(json!({ "model": "pplx-decider-flash", "answers": answers }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let base_path = create_temp_dir("legacy_standfirst_repair");
+        let mut state = AppState::new(Some(base_path.join("data")), false).unwrap();
+        state.enricher_endpoints = EnricherEndpoints {
+            arxiv_api_url: format!("http://{}/unused/arxiv", addr),
+            crossref_api_url: format!("http://{}/unused/crossref", addr),
+            openalex_api_url: format!("http://{}/unused/openalex", addr),
+            pubmed_api_url: format!("http://{}/unused/pubmed", addr),
+            europepmc_api_url: format!("http://{}/unused/epmc", addr),
+            semanticscholar_api_url: format!("http://{}/unused/s2", addr),
+            allow_local_or_example_urls: true,
+        };
+
+        dispatch_api_request(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(json!({
+                "ai_provider": "local-decider",
+                "provider_api_url": format!("http://{}/jev/v1/decisions", addr),
+                "jev_model": "pplx-decider-flash"
+            })),
+        )
+        .await
+        .unwrap();
+
+        let q = state
+            .db
+            .create_query(
+                "Computational Framework",
+                "noul",
+                "Does this present a computational framework?",
+                &json!({"true": "Yes", "false": "No"}),
+                2.0,
+                true,
+            )
+            .unwrap();
+        let qid = q["id"].as_i64().unwrap();
+
+        let feed = state
+            .db
+            .create_feed(
+                "Nature Reviews Neuroscience",
+                &format!("http://{}/empty.rss", addr),
+                "Neuroscience",
+                true,
+            )
+            .unwrap();
+        let fid = feed["id"].as_i64().unwrap();
+
+        let inserted = state
+            .db
+            .insert_new_entries(&[json!({
+                "entry_uid": "nrn_stat_learning",
+                "feed_id": fid,
+                "journal_title": "Nature Reviews Neuroscience",
+                "title": "The what, how and where of statistical learning: a neurocognitive synthesis",
+                "link": format!("http://{}/articles/s41583-026-01100-x", addr),
+                "authors": "Christopher M. Conway, Karolina Janacsek, Joshua Buffington, Michael T. Ullman",
+                "published_at": "2026-11-25",
+                "summary": "Nature Reviews Neuroscience, Published online: 25 November 2026; doi:10.1038/s41583-026-01100-x\nThe capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Conway et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits."
+            })])
+            .unwrap();
+        let eid = inserted[0]["id"].as_i64().unwrap();
+
+        // Simulate pre-v2 DB state (`abstract_enriched_ver = 0`) + stale low Jev score (0.10)
+        {
+            let conn = state.db.connect().unwrap();
+            conn.execute(
+                "UPDATE entries SET abstract_enriched_ver = 0 WHERE id = ?",
+                &[eid.into()],
+            )
+            .unwrap();
+        }
+        let mut stale_scores = HashMap::new();
+        stale_scores.insert(qid, json!({"normalized_score": 0.10}));
+        state.db.save_entry_scores(eid, &stale_scores).unwrap();
+
+        let refresh_res = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/feeds/refresh",
+            Some(json!({ "evaluate_unscored_active": false })),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(refresh_res["abstracts_enriched"], 1);
+        assert_eq!(refresh_res["entries_evaluated"], 1);
+
+        let entries_after = state.db.list_entries("active", None, None).unwrap();
+        assert!(entries_after[0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("Marr’s levels of analysis"));
+        assert!((entries_after[0]["relevance_pct"].as_f64().unwrap() - 94.0).abs() < 0.2);
+        assert!(last_jev_abstract
+            .lock()
+            .unwrap()
+            .contains("Marr’s levels of analysis"));
 
         let _ = std::fs::remove_dir_all(&base_path);
     }

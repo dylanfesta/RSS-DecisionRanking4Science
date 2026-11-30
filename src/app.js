@@ -55,6 +55,15 @@ const state = {
     active: { mode: "all", selectedIds: new Set(), searchQuery: "" },
     archive: { mode: "all", selectedIds: new Set(), searchQuery: "" },
   },
+  pendingEntryIds: new Set(),
+  dirtyTabs: {
+    ranked: false,
+    archive: true,
+    feeds: false,
+    queries: false,
+  },
+  isUpdatingFeeds: false,
+  hasTauriProgressEvents: false,
 };
 
 async function openExternalUrl(url) {
@@ -104,6 +113,59 @@ function showToast(message, type = "info") {
   setTimeout(() => {
     el.remove();
   }, 4200);
+}
+
+const coalescedToastState = {
+  archive: { el: null, count: 0, timer: null },
+  unarchive: { el: null, count: 0, timer: null },
+};
+
+function showCoalescedEntryToast(kind, delta = 1) {
+  const container = document.getElementById("toast-container");
+  if (!container) return;
+  const slot = coalescedToastState[kind];
+  if (!slot) return;
+
+  if (slot.el && slot.el.isConnected) {
+    slot.count += delta;
+  } else {
+    slot.count = delta;
+    const el = document.createElement("div");
+    el.className = "toast info";
+    container.appendChild(el);
+    slot.el = el;
+  }
+
+  if (kind === "archive") {
+    slot.el.textContent =
+      slot.count === 1
+        ? "Entry moved to Archive."
+        : `${slot.count} entries moved to Archive.`;
+  } else {
+    slot.el.textContent =
+      slot.count === 1
+        ? "Entry restored to Ranked Feed."
+        : `${slot.count} entries restored to Ranked Feed.`;
+  }
+
+  if (slot.timer) clearTimeout(slot.timer);
+  slot.timer = setTimeout(() => {
+    if (slot.el) slot.el.remove();
+    slot.el = null;
+    slot.count = 0;
+    slot.timer = null;
+  }, 2600);
+}
+
+function debounce(fn, delayMs = 150) {
+  let timer = null;
+  return function (...args) {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      timer = null;
+      fn.apply(this, args);
+    }, delayMs);
+  };
 }
 
 function getTauriInvoke() {
@@ -851,12 +913,31 @@ function renderEntryCard(entry, isArchived = false) {
           <div class="entry-footer-bar">
             ${
               entry.summary
-                ? `<button type="button" class="entry-abstract-toggle" aria-expanded="false">▸ Show Abstract / Summary</button>`
+                ? `<button type="button" class="btn btn-sm btn-outline entry-abstract-toggle" aria-expanded="false">
+                    <svg class="entry-footer-icon" aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"></path>
+                      <polyline points="14 2 14 8 20 8"></polyline>
+                      <line x1="16" y1="13" x2="8" y2="13"></line>
+                      <line x1="16" y1="17" x2="8" y2="17"></line>
+                      <polyline points="10 9 9 9 8 9"></polyline>
+                    </svg>
+                    <span class="entry-abstract-toggle-label">Show Abstract / Summary</span>
+                    <svg class="entry-abstract-chevron" aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="9 18 15 12 9 6"></polyline>
+                    </svg>
+                  </button>`
                 : ""
             }
             ${
               entry.link
-                ? `<a href="${escapeHtml(entry.link)}" class="external-article-link entry-paper-link" target="_blank" rel="noopener noreferrer" title="${escapeHtml(entry.link)}">Open Paper ↗</a>`
+                ? `<a href="${escapeHtml(entry.link)}" class="btn btn-sm btn-outline external-article-link entry-paper-link" target="_blank" rel="noopener noreferrer" title="${escapeHtml(entry.link)}">
+                    <svg class="entry-footer-icon" aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path>
+                      <polyline points="15 3 21 3 21 9"></polyline>
+                      <line x1="10" y1="14" x2="21" y2="3"></line>
+                    </svg>
+                    <span>Open Paper</span>
+                  </a>`
                 : ""
             }
           </div>
@@ -1162,6 +1243,95 @@ function initJournalMultiselect(scope) {
   });
 }
 
+function renderEntriesEmptyState(scope) {
+  const isArchive = scope === "archive";
+  const container = document.getElementById(
+    isArchive ? "archived-entries-list" : "active-entries-list"
+  );
+  if (!container) return;
+  const search = document
+    .getElementById(isArchive ? "archive-search-input" : "active-search-input")
+    .value.trim();
+  const feedIdsParam = getJournalFilterQueryParam(scope);
+
+  if (feedIdsParam === "none") {
+    container.innerHTML = `
+      <div class="empty-state">
+        <h3>No Journals Selected</h3>
+        <p>Open the journal selector above and check one or more journals (or click <strong>Select all</strong>) to ${
+          isArchive ? "view archived" : "display active"
+        } papers.</p>
+      </div>
+    `;
+  } else if (feedIdsParam !== null || search) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <h3>No Matching ${isArchive ? "Archived" : "Active"} Entries</h3>
+        <p>No ${
+          isArchive ? "archived" : "active"
+        } papers match your current search or selected journal filters.</p>
+      </div>
+    `;
+  } else if (isArchive) {
+    container.innerHTML = `
+      <div class="empty-state">
+        <h3>Archive is Empty</h3>
+        <p>Papers you archive from the Ranked Feed appear here and are permanently remembered so they won't be re-scored on future updates.</p>
+      </div>
+    `;
+  } else {
+    container.innerHTML = `
+      <div class="empty-state">
+        <h3>No Active RSS Entries</h3>
+        <p>Click <strong>"↻ Update Feeds (New Entries Only)"</strong> above to fetch your scientific journal feeds and rank new papers with Jev.</p>
+      </div>
+    `;
+  }
+}
+
+function adjustLocalFeedStatsForEntries(entries, fromScope) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  const isFromActive = fromScope === "active";
+  const scopeStats = state.feedStats[fromScope] || {};
+
+  for (const entry of entries) {
+    if (!entry || entry.feed_id === null || entry.feed_id === undefined) continue;
+    const fidNum = Number(entry.feed_id);
+    const fidKey = String(fidNum);
+
+    const statObj = scopeStats[fidKey];
+    if (statObj) {
+      statObj.total = Math.max(0, Number(statObj.total || 0) - 1);
+      if (entry.is_scored && Array.isArray(statObj.scored_pcts)) {
+        const targetPct = Number(entry.relevance_pct || 0);
+        const pctIdx = statObj.scored_pcts.findIndex(
+          (p) => Math.abs(Number(p) - targetPct) < 0.05
+        );
+        if (pctIdx !== -1) {
+          statObj.scored_pcts.splice(pctIdx, 1);
+        }
+      }
+    }
+
+    const feedItem = state.feeds.find((f) => Number(f.id) === fidNum);
+    if (feedItem) {
+      if (isFromActive) {
+        feedItem.active_entries = Math.max(0, Number(feedItem.active_entries || 0) - 1);
+        feedItem.archived_entries = Number(feedItem.archived_entries || 0) + 1;
+      } else {
+        feedItem.archived_entries = Math.max(0, Number(feedItem.archived_entries || 0) - 1);
+        feedItem.active_entries = Number(feedItem.active_entries || 0) + 1;
+      }
+    }
+  }
+
+  syncJournalFilterSummaryUI(fromScope);
+  const cfg = getJournalFilterConfig(fromScope);
+  if (cfg.panel && !cfg.panel.classList.contains("hidden")) {
+    renderJournalFilterOptions(fromScope);
+  }
+}
+
 async function loadActiveEntries() {
   const search = document.getElementById("active-search-input").value.trim();
   const feedIdsParam = getJournalFilterQueryParam("active");
@@ -1170,10 +1340,15 @@ async function loadActiveEntries() {
   if (feedIdsParam !== null) params.set("feed_ids", feedIdsParam);
 
   const data = await apiFetch(`/api/entries?${params.toString()}`);
+  state.dirtyTabs.ranked = false;
   state.activeEntries = data.entries || [];
   if (data.feed_stats) {
     state.feedStats.active = data.feed_stats;
-    renderJournalFilterOptions("active");
+    const cfg = getJournalFilterConfig("active");
+    syncJournalFilterSummaryUI("active");
+    if (cfg.panel && !cfg.panel.classList.contains("hidden")) {
+      renderJournalFilterOptions("active");
+    }
   }
   updateCountsUI(data.counts);
   if (data.app_version) {
@@ -1182,28 +1357,7 @@ async function loadActiveEntries() {
 
   const container = document.getElementById("active-entries-list");
   if (state.activeEntries.length === 0) {
-    if (feedIdsParam === "none") {
-      container.innerHTML = `
-        <div class="empty-state">
-          <h3>No Journals Selected</h3>
-          <p>Open the journal selector above and check one or more journals (or click <strong>Select all</strong>) to display active papers.</p>
-        </div>
-      `;
-    } else if (feedIdsParam !== null || search) {
-      container.innerHTML = `
-        <div class="empty-state">
-          <h3>No Matching Active Entries</h3>
-          <p>No active papers match your current search or selected journal filters.</p>
-        </div>
-      `;
-    } else {
-      container.innerHTML = `
-        <div class="empty-state">
-          <h3>No Active RSS Entries</h3>
-          <p>Click <strong>"↻ Update Feeds (New Entries Only)"</strong> above to fetch your scientific journal feeds and rank new papers with Jev.</p>
-        </div>
-      `;
-    }
+    renderEntriesEmptyState("active");
     return;
   }
   container.innerHTML = state.activeEntries.map((e) => renderEntryCard(e, false)).join("");
@@ -1217,10 +1371,15 @@ async function loadArchivedEntries() {
   if (feedIdsParam !== null) params.set("feed_ids", feedIdsParam);
 
   const data = await apiFetch(`/api/entries?${params.toString()}`);
+  state.dirtyTabs.archive = false;
   state.archivedEntries = data.entries || [];
   if (data.feed_stats) {
     state.feedStats.archive = data.feed_stats;
-    renderJournalFilterOptions("archive");
+    const cfg = getJournalFilterConfig("archive");
+    syncJournalFilterSummaryUI("archive");
+    if (cfg.panel && !cfg.panel.classList.contains("hidden")) {
+      renderJournalFilterOptions("archive");
+    }
   }
   updateCountsUI(data.counts);
   if (data.app_version) {
@@ -1229,28 +1388,7 @@ async function loadArchivedEntries() {
 
   const container = document.getElementById("archived-entries-list");
   if (state.archivedEntries.length === 0) {
-    if (feedIdsParam === "none") {
-      container.innerHTML = `
-        <div class="empty-state">
-          <h3>No Journals Selected</h3>
-          <p>Open the journal selector above and check one or more journals (or click <strong>Select all</strong>) to view archived papers.</p>
-        </div>
-      `;
-    } else if (feedIdsParam !== null || search) {
-      container.innerHTML = `
-        <div class="empty-state">
-          <h3>No Matching Archived Entries</h3>
-          <p>No archived papers match your current search or selected journal filters.</p>
-        </div>
-      `;
-    } else {
-      container.innerHTML = `
-        <div class="empty-state">
-          <h3>Archive is Empty</h3>
-          <p>Papers you archive from the Ranked Feed appear here and are permanently remembered so they won't be re-scored on future updates.</p>
-        </div>
-      `;
-    }
+    renderEntriesEmptyState("archive");
     return;
   }
   container.innerHTML = state.archivedEntries.map((e) => renderEntryCard(e, true)).join("");
@@ -1417,6 +1555,7 @@ function renderFeedsList() {
 
 async function loadFeeds() {
   const data = await apiFetch("/api/feeds");
+  state.dirtyTabs.feeds = false;
   state.feeds = (data.feeds || []).slice().sort((a, b) =>
     String(a.title || "").localeCompare(String(b.title || ""), undefined, { sensitivity: "base" })
   );
@@ -1582,6 +1721,7 @@ function renderQueriesList() {
 
 async function loadQueries() {
   const data = await apiFetch("/api/queries");
+  state.dirtyTabs.queries = false;
   state.queries = data.queries || [];
   populateTesterQueriesDropdown();
   renderQueriesList();
@@ -2133,22 +2273,257 @@ function initThemeToggle() {
   });
 }
 
-// --- Live SQLite Watcher Event Listener (Tauri) ---
+// --- Live SQLite Watcher & Feed Progress Event Listener (Tauri) ---
+
+function setStepRowState(rowEl, statEl, stepState, statText) {
+  if (rowEl) {
+    rowEl.dataset.state = stepState;
+    const ind = rowEl.querySelector(".step-indicator");
+    if (ind) {
+      ind.textContent = stepState === "done" ? "✓" : stepState === "active" ? "●" : "○";
+    }
+  }
+  if (statEl && statText !== undefined) {
+    statEl.textContent = statText;
+  }
+}
+
+function openFeedUpdateModal(evaluateUnscoredActive = false) {
+  const dialog = document.getElementById("feed-update-dialog");
+  if (!dialog) return;
+
+  const titleEl = document.getElementById("feed-update-modal-title");
+  const pctBadge = document.getElementById("feed-update-pct-badge");
+  const discoverySummary = document.getElementById("feed-update-discovery-summary");
+  const phaseLabel = document.getElementById("feed-update-phase-label");
+  const progressEl = document.getElementById("feed-update-progress");
+  const currentItemEl = document.getElementById("feed-update-current-item");
+  const cancelBtn = document.getElementById("btn-cancel-feed-update");
+
+  if (titleEl) {
+    titleEl.textContent = evaluateUnscoredActive
+      ? "Updating & Scoring Papers…"
+      : "Updating RSS Feeds…";
+  }
+  if (pctBadge) pctBadge.textContent = "Checking…";
+  if (discoverySummary) {
+    discoverySummary.textContent = "Checking enabled journal feeds for new papers…";
+  }
+  if (phaseLabel) phaseLabel.textContent = "Fetching RSS feeds…";
+  if (progressEl) {
+    progressEl.max = 100;
+    progressEl.removeAttribute("value");
+  }
+  if (currentItemEl) currentItemEl.textContent = "";
+  if (cancelBtn) {
+    cancelBtn.disabled = false;
+    cancelBtn.textContent = "Cancel";
+  }
+
+  setStepRowState(
+    document.getElementById("step-row-feeds"),
+    document.getElementById("step-stat-feeds"),
+    "active",
+    "Starting…"
+  );
+  setStepRowState(
+    document.getElementById("step-row-abstracts"),
+    document.getElementById("step-stat-abstracts"),
+    "pending",
+    "Waiting"
+  );
+  setStepRowState(
+    document.getElementById("step-row-jev"),
+    document.getElementById("step-stat-jev"),
+    "pending",
+    "Waiting"
+  );
+
+  if (!dialog.open) {
+    dialog.showModal();
+  }
+}
+
+function applyFeedUpdateProgress(p) {
+  if (!p) return;
+  const pctBadge = document.getElementById("feed-update-pct-badge");
+  const discoverySummary = document.getElementById("feed-update-discovery-summary");
+  const phaseLabel = document.getElementById("feed-update-phase-label");
+  const progressEl = document.getElementById("feed-update-progress");
+  const currentItemEl = document.getElementById("feed-update-current-item");
+
+  const stepFeeds = document.getElementById("step-row-feeds");
+  const statFeeds = document.getElementById("step-stat-feeds");
+  const stepAbs = document.getElementById("step-row-abstracts");
+  const statAbs = document.getElementById("step-stat-abstracts");
+  const stepJev = document.getElementById("step-row-jev");
+  const statJev = document.getElementById("step-stat-jev");
+
+  const phase = p.phase || "fetching_feeds";
+  const feedsTotal = Number(p.feeds_total || 0);
+  const feedsDone = Number(p.feeds_completed || 0);
+  const newFound = Number(p.new_entries_found || 0);
+  const skippedKnown = Number(p.skipped_known || 0);
+  const absTotal = Number(p.abstracts_total || 0);
+  const absDone = Number(p.abstracts_completed || 0);
+  const absEnriched = Number(p.abstracts_enriched || 0);
+  const jevTotal = Number(p.jev_total || 0);
+  const jevDone = Number(p.jev_completed || 0);
+  const totalUnits = Number(p.overall_total_units || 0);
+  const doneUnits = Number(p.overall_completed_units || 0);
+
+  if (phase === "fetching_feeds") {
+    if (progressEl) progressEl.removeAttribute("value");
+    if (pctBadge) {
+      pctBadge.textContent = feedsTotal > 0 ? `${feedsDone}/${feedsTotal} feeds` : "Checking…";
+    }
+    if (discoverySummary) {
+      discoverySummary.textContent =
+        feedsTotal > 0
+          ? `Checking ${feedsTotal} enabled RSS feed${feedsTotal === 1 ? "" : "s"} (${feedsDone} done)…`
+          : "Scanning active entries…";
+    }
+    setStepRowState(
+      stepFeeds,
+      statFeeds,
+      "active",
+      feedsTotal > 0 ? `${feedsDone} / ${feedsTotal}` : "Checking…"
+    );
+    setStepRowState(stepAbs, statAbs, "pending", "Waiting");
+    setStepRowState(stepJev, statJev, "pending", "Waiting");
+  } else {
+    if (discoverySummary) {
+      const extraUnscored = Math.max(0, jevTotal - newFound);
+      const unscoredNote = extraUnscored > 0 ? ` · +${extraUnscored} unscored active` : "";
+      discoverySummary.textContent = `Discovered ${newFound} new paper${
+        newFound === 1 ? "" : "s"
+      } (${skippedKnown} already remembered${unscoredNote})`;
+    }
+
+    if (progressEl) {
+      if (totalUnits > 0) {
+        const clamped = Math.min(doneUnits, totalUnits);
+        progressEl.max = totalUnits;
+        progressEl.value = clamped;
+        if (pctBadge) {
+          pctBadge.textContent = `${Math.round((clamped / totalUnits) * 100)}%`;
+        }
+      } else {
+        progressEl.max = 1;
+        progressEl.value = 1;
+        if (pctBadge) pctBadge.textContent = "100%";
+      }
+    }
+
+    setStepRowState(
+      stepFeeds,
+      statFeeds,
+      "done",
+      `${feedsDone} / ${feedsTotal} (${newFound} new)`
+    );
+
+    if (phase === "enriching_abstracts") {
+      setStepRowState(
+        stepAbs,
+        statAbs,
+        "active",
+        `${absDone} / ${absTotal} (${absEnriched} enriched)`
+      );
+      setStepRowState(
+        stepJev,
+        statJev,
+        "pending",
+        jevTotal > 0 ? `0 / ${jevTotal}` : "Waiting"
+      );
+    } else if (phase === "saving_entries" || phase === "scoring_jev") {
+      setStepRowState(
+        stepAbs,
+        statAbs,
+        "done",
+        absTotal === 0
+          ? "Complete in RSS"
+          : `${absDone} / ${absTotal} (${absEnriched} enriched)`
+      );
+      setStepRowState(
+        stepJev,
+        statJev,
+        jevTotal > 0 ? "active" : "done",
+        jevTotal > 0 ? `${jevDone} / ${jevTotal}` : "0 queued"
+      );
+    } else if (phase === "done") {
+      setStepRowState(
+        stepAbs,
+        statAbs,
+        "done",
+        absTotal === 0
+          ? "Complete in RSS"
+          : `${absDone} / ${absTotal} (${absEnriched} enriched)`
+      );
+      setStepRowState(
+        stepJev,
+        statJev,
+        "done",
+        jevTotal > 0 ? `${jevDone} / ${jevTotal} ranked` : "0 queued"
+      );
+    }
+  }
+
+  if (phaseLabel && p.message) {
+    phaseLabel.textContent = p.message;
+  }
+  if (currentItemEl) {
+    currentItemEl.textContent = p.current_item_title ? p.current_item_title : "";
+  }
+}
+
+function closeFeedUpdateModal() {
+  const dialog = document.getElementById("feed-update-dialog");
+  if (dialog && dialog.open) {
+    dialog.close();
+  }
+}
 
 function initTauriLiveSync() {
   const listenFn =
     (window.__TAURI__ && window.__TAURI__.event && window.__TAURI__.event.listen) ||
+    (window.__TAURI_INTERNALS__ &&
+      window.__TAURI__ &&
+      window.__TAURI__.event &&
+      window.__TAURI__.event.listen) ||
     null;
 
   if (typeof listenFn === "function") {
+    listenFn("feed-refresh-progress", (event) => {
+      if (state.isUpdatingFeeds && event && event.payload) {
+        applyFeedUpdateProgress(event.payload);
+      }
+    })
+      .then(() => {
+        state.hasTauriProgressEvents = true;
+      })
+      .catch(() => {
+        state.hasTauriProgressEvents = false;
+      });
+
     listenFn("db-updated", async () => {
-      await Promise.all([
+      if (state.isUpdatingFeeds || state.pendingEntryIds.size > 0) {
+        return;
+      }
+      const archiveTabActive = document
+        .getElementById("tab-archive")
+        ?.classList.contains("active");
+      const tasks = [
         loadSettings(),
         loadFeeds(),
         loadQueries(),
         loadActiveEntries(),
-        loadArchivedEntries(),
-      ]);
+      ];
+      if (archiveTabActive) {
+        tasks.push(loadArchivedEntries());
+      } else {
+        state.dirtyTabs.archive = true;
+      }
+      await Promise.all(tasks);
       showToast("Live-synced updates from AI Agent / SQLite!", "info");
     });
   }
@@ -2170,9 +2545,16 @@ function initEventListeners() {
       if (textEl) {
         const isNowOpen = textEl.classList.toggle("hidden") === false;
         abstractToggle.setAttribute("aria-expanded", isNowOpen ? "true" : "false");
-        abstractToggle.textContent = isNowOpen
-          ? "▾ Hide Abstract / Summary"
-          : "▸ Show Abstract / Summary";
+        const labelEl = abstractToggle.querySelector(".entry-abstract-toggle-label");
+        if (labelEl) {
+          labelEl.textContent = isNowOpen
+            ? "Hide Abstract / Summary"
+            : "Show Abstract / Summary";
+        } else {
+          abstractToggle.textContent = isNowOpen
+            ? "Hide Abstract / Summary"
+            : "Show Abstract / Summary";
+        }
       }
       return;
     }
@@ -2200,11 +2582,37 @@ function initEventListeners() {
       closeAllJournalDropdowns();
       const target = btn.dataset.tab;
       switchTab(target);
-      if (target === "tab-ranked") loadActiveEntries();
-      if (target === "tab-archive") loadArchivedEntries();
-      if (target === "tab-feeds") loadFeeds();
-      if (target === "tab-queries") loadQueries();
+      if (target === "tab-ranked" && state.dirtyTabs.ranked) loadActiveEntries();
+      if (target === "tab-archive" && state.dirtyTabs.archive) loadArchivedEntries();
+      if (target === "tab-feeds" && state.dirtyTabs.feeds) loadFeeds();
+      if (target === "tab-queries" && state.dirtyTabs.queries) loadQueries();
     });
+  });
+
+  // Feed Update Locked Modal Controls
+  const feedUpdateDialog = document.getElementById("feed-update-dialog");
+  if (feedUpdateDialog) {
+    feedUpdateDialog.addEventListener("cancel", (e) => {
+      if (state.isUpdatingFeeds) {
+        e.preventDefault();
+      }
+    });
+    feedUpdateDialog.addEventListener("close", () => {
+      feedUpdateDialog.returnValue = "";
+    });
+  }
+
+  document.getElementById("btn-cancel-feed-update")?.addEventListener("click", async () => {
+    const cancelBtn = document.getElementById("btn-cancel-feed-update");
+    if (cancelBtn) {
+      cancelBtn.disabled = true;
+      cancelBtn.textContent = "Cancelling…";
+    }
+    try {
+      await apiFetch("/api/feeds/refresh/cancel", { method: "POST" });
+    } catch (_err) {
+      // Ignore if already finished
+    }
   });
 
   // Auth & generic modal controls
@@ -2491,37 +2899,87 @@ function initEventListeners() {
     showToast("API key cleared from memory.", "info");
   });
 
-  // Refresh feeds (New Only) & Score Unscored Active
+  // Refresh feeds (New Only) & Score Unscored Active (Locked Modal + Live Progress Bar)
   async function triggerFeedRefresh(evaluateUnscoredActive = false) {
-    const btn = evaluateUnscoredActive
-      ? document.getElementById("btn-score-unscored")
-      : document.getElementById("btn-refresh-feeds");
-    const origText = btn.textContent;
-    btn.disabled = true;
-    btn.textContent = "⏳ Updating & Ranking with Jev...";
+    if (state.isUpdatingFeeds) return;
+
+    const refreshBtn = document.getElementById("btn-refresh-feeds");
+    const scoreBtn = document.getElementById("btn-score-unscored");
+    const activeBtn = evaluateUnscoredActive ? scoreBtn : refreshBtn;
+    const origText = activeBtn ? activeBtn.textContent : "";
+
+    state.isUpdatingFeeds = true;
+    if (refreshBtn) refreshBtn.disabled = true;
+    if (scoreBtn) scoreBtn.disabled = true;
+    if (activeBtn) activeBtn.textContent = "⏳ Updating…";
+
+    openFeedUpdateModal(evaluateUnscoredActive);
+
+    let pollTimer = null;
+    if (!state.hasTauriProgressEvents) {
+      pollTimer = setInterval(async () => {
+        if (!state.isUpdatingFeeds) return;
+        try {
+          const p = await apiFetch("/api/feeds/refresh/progress");
+          if (state.isUpdatingFeeds && p) {
+            applyFeedUpdateProgress(p);
+          }
+        } catch (_err) {
+          // Ignore transient poll errors
+        }
+      }, 220);
+    }
 
     try {
       const res = await apiFetch("/api/feeds/refresh", {
         method: "POST",
         body: JSON.stringify({ evaluate_unscored_active: evaluateUnscoredActive }),
       });
-      updateCountsUI(res.counts);
-      const banner = document.getElementById("refresh-summary-banner");
-      banner.classList.remove("hidden");
-      banner.textContent = `Fetched ${res.feeds_fetched} feeds: ${res.newly_inserted} new entries discovered, ${res.skipped_known} remembered entries skipped, ${res.entries_evaluated} evaluated by Jev.`;
 
-      if (res.evaluation_errors && res.evaluation_errors.length > 0) {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+
+      updateCountsUI(res.counts);
+      state.dirtyTabs.archive = true;
+
+      // Load settled Ranked Feed & Feeds once while modal is still locking the view
+      await Promise.all([loadActiveEntries(), loadFeeds()]);
+
+      const banner = document.getElementById("refresh-summary-banner");
+      if (banner) {
+        banner.classList.remove("hidden");
+        const enrichedNote =
+          res.abstracts_enriched && res.abstracts_enriched > 0
+            ? `, ${res.abstracts_enriched} abstract(s) enriched`
+            : "";
+        const cancelledNote = res.cancelled ? " (Stopped early by user)" : "";
+        banner.textContent = `Fetched ${res.feeds_fetched} feeds: ${res.newly_inserted} new entries discovered${enrichedNote}, ${res.skipped_known} remembered entries skipped, ${res.entries_evaluated} evaluated by Jev.${cancelledNote}`;
+      }
+
+      if (res.cancelled) {
+        showToast(
+          `Update stopped (${res.newly_inserted} new saved, ${res.entries_evaluated} ranked).`,
+          "info"
+        );
+      } else if (res.evaluation_errors && res.evaluation_errors.length > 0) {
         showToast(res.evaluation_errors[0].error, "error");
       } else {
-        showToast(`Feed update complete (${res.newly_inserted} new, ${res.skipped_known} skipped).`, "success");
+        showToast(
+          `Feed update complete (${res.newly_inserted} new, ${res.entries_evaluated} ranked).`,
+          "success"
+        );
       }
-      await loadActiveEntries();
-      await loadFeeds();
     } catch (err) {
       showToast(err.message, "error");
     } finally {
-      btn.disabled = false;
-      btn.textContent = origText;
+      if (pollTimer) clearInterval(pollTimer);
+      state.isUpdatingFeeds = false;
+      closeFeedUpdateModal();
+      if (refreshBtn) refreshBtn.disabled = false;
+      if (scoreBtn) scoreBtn.disabled = false;
+      if (activeBtn) activeBtn.textContent = origText;
     }
   }
 
@@ -2561,9 +3019,13 @@ function initEventListeners() {
     });
   }
 
-  // Search & Journal Multi-Select Filters
-  document.getElementById("active-search-input").addEventListener("input", () => loadActiveEntries());
-  document.getElementById("archive-search-input").addEventListener("input", () => loadArchivedEntries());
+  // Search & Journal Multi-Select Filters (debounced input for smooth INP)
+  document
+    .getElementById("active-search-input")
+    .addEventListener("input", debounce(() => loadActiveEntries(), 140));
+  document
+    .getElementById("archive-search-input")
+    .addEventListener("input", debounce(() => loadArchivedEntries(), 140));
   initJournalMultiselect("active");
   initJournalMultiselect("archive");
 
@@ -2590,7 +3052,7 @@ function initEventListeners() {
     }
   });
 
-  // Bulk Archive Below Threshold
+  // Bulk Archive Below Threshold (Optimistic Instant Removal + Background Persist)
   const bulkThresholdInput = document.getElementById("bulk-threshold-input");
   if (bulkThresholdInput) {
     bulkThresholdInput.addEventListener("input", () => {
@@ -2599,40 +3061,168 @@ function initEventListeners() {
     });
   }
 
-  document.getElementById("btn-archive-below").addEventListener("click", async () => {
+  document.getElementById("btn-archive-below").addEventListener("click", () => {
     const thresh = Number(document.getElementById("bulk-threshold-input").value || 0);
-    const toArchive = state.activeEntries
-      .filter((e) => e.is_scored && Number(e.relevance_pct) < thresh)
-      .map((e) => e.id);
-    if (toArchive.length === 0) {
+    const matchingEntries = state.activeEntries.filter(
+      (e) =>
+        e.is_scored &&
+        Number(e.relevance_pct) < thresh &&
+        !state.pendingEntryIds.has(Number(e.id))
+    );
+    if (matchingEntries.length === 0) {
       showToast(`No scored active entries below ${thresh}%.`, "info");
       return;
     }
-    const res = await apiFetch("/api/entries/archive-bulk", {
-      method: "POST",
-      body: JSON.stringify({ entry_ids: toArchive }),
+
+    const toArchiveIds = matchingEntries.map((e) => Number(e.id));
+    const toArchiveSet = new Set(toArchiveIds);
+    for (const id of toArchiveIds) {
+      state.pendingEntryIds.add(id);
+    }
+
+    // Immediate optimistic DOM & state update
+    state.activeEntries = state.activeEntries.filter((e) => !toArchiveSet.has(Number(e.id)));
+    const container = document.getElementById("active-entries-list");
+    if (container) {
+      if (state.activeEntries.length === 0) {
+        renderEntriesEmptyState("active");
+      } else {
+        for (const id of toArchiveIds) {
+          container.querySelector(`.entry-card[data-entry-id="${id}"]`)?.remove();
+        }
+      }
+    }
+
+    const countDelta = toArchiveIds.length;
+    const nextActive = Math.max(0, Number(state.counts.active_entries || 0) - countDelta);
+    const nextArchived = Number(state.counts.archived_entries || 0) + countDelta;
+    updateCountsUI({
+      active_entries: nextActive,
+      archived_entries: nextArchived,
+      total_remembered_entries: nextActive + nextArchived,
     });
-    showToast(`Archived ${res.archived_count} entries below ${thresh}%.`, "success");
-    await Promise.all([loadActiveEntries(), loadFeeds()]);
+    adjustLocalFeedStatsForEntries(matchingEntries, "active");
+    state.dirtyTabs.archive = true;
+    state.dirtyTabs.feeds = true;
+    showToast(`Archived ${countDelta} entries below ${thresh}%.`, "success");
+
+    // Persist in background; reconcile counts when pending mutations settle or restore on error
+    apiFetch("/api/entries/archive-bulk", {
+      method: "POST",
+      body: JSON.stringify({ entry_ids: toArchiveIds }),
+    })
+      .then((res) => {
+        for (const id of toArchiveIds) state.pendingEntryIds.delete(id);
+        if (state.pendingEntryIds.size === 0 && res && res.counts) {
+          updateCountsUI(res.counts);
+        }
+      })
+      .catch(async (err) => {
+        for (const id of toArchiveIds) state.pendingEntryIds.delete(id);
+        showToast(err.message || "Bulk archive failed — restoring entries.", "error");
+        await Promise.all([loadActiveEntries(), loadFeeds()]);
+      });
   });
 
+  function optimisticMoveSingleEntry(id, fromScope, triggerBtn) {
+    if (state.pendingEntryIds.has(id)) return;
+    const isArchiving = fromScope === "active";
+    const sourceList = isArchiving ? state.activeEntries : state.archivedEntries;
+    const idx = sourceList.findIndex((e) => Number(e.id) === id);
+    const entry = idx !== -1 ? sourceList[idx] : null;
+
+    state.pendingEntryIds.add(id);
+
+    const container = document.getElementById(
+      isArchiving ? "active-entries-list" : "archived-entries-list"
+    );
+    const cardEl = container?.querySelector(`.entry-card[data-entry-id="${id}"]`);
+    const shouldMoveKeyboardFocus = Boolean(
+      cardEl && cardEl.contains(document.activeElement) && triggerBtn?.matches(":focus-visible")
+    );
+    const btnSelector = isArchiving ? ".btn-archive-entry" : ".btn-unarchive-entry";
+    let nextFocusEl = null;
+    if (shouldMoveKeyboardFocus && cardEl) {
+      const nextCard = cardEl.nextElementSibling || cardEl.previousElementSibling;
+      nextFocusEl =
+        nextCard?.querySelector(btnSelector) ||
+        document.getElementById(isArchiving ? "btn-refresh-feeds" : "archive-search-input");
+    }
+
+    if (idx !== -1) {
+      sourceList.splice(idx, 1);
+    }
+    if (cardEl) {
+      cardEl.remove();
+    }
+    if (sourceList.length === 0) {
+      renderEntriesEmptyState(fromScope);
+    }
+    if (nextFocusEl) {
+      nextFocusEl.focus();
+    }
+
+    const nextActive = isArchiving
+      ? Math.max(0, Number(state.counts.active_entries || 0) - 1)
+      : Number(state.counts.active_entries || 0) + 1;
+    const nextArchived = isArchiving
+      ? Number(state.counts.archived_entries || 0) + 1
+      : Math.max(0, Number(state.counts.archived_entries || 0) - 1);
+    updateCountsUI({
+      active_entries: nextActive,
+      archived_entries: nextArchived,
+      total_remembered_entries: nextActive + nextArchived,
+    });
+
+    if (entry) {
+      adjustLocalFeedStatsForEntries([entry], fromScope);
+    }
+    if (isArchiving) {
+      state.dirtyTabs.archive = true;
+    } else {
+      state.dirtyTabs.ranked = true;
+    }
+    state.dirtyTabs.feeds = true;
+
+    showCoalescedEntryToast(isArchiving ? "archive" : "unarchive", 1);
+
+    const endpoint = isArchiving
+      ? `/api/entries/${id}/archive`
+      : `/api/entries/${id}/unarchive`;
+    apiFetch(endpoint, { method: "POST" })
+      .then((res) => {
+        state.pendingEntryIds.delete(id);
+        if (state.pendingEntryIds.size === 0 && res && res.counts) {
+          updateCountsUI(res.counts);
+        }
+      })
+      .catch(async (err) => {
+        state.pendingEntryIds.delete(id);
+        showToast(
+          err.message || `Failed to ${isArchiving ? "archive" : "unarchive"} entry — restoring.`,
+          "error"
+        );
+        if (isArchiving) {
+          await Promise.all([loadActiveEntries(), loadFeeds()]);
+        } else {
+          await Promise.all([loadArchivedEntries(), loadFeeds()]);
+        }
+      });
+  }
+
   // Delegated click handlers for Active & Archived entry lists
-  document.body.addEventListener("click", async (e) => {
+  document.body.addEventListener("click", (e) => {
     const archiveBtn = e.target.closest(".btn-archive-entry");
     if (archiveBtn) {
       const id = Number(archiveBtn.dataset.id);
-      await apiFetch(`/api/entries/${id}/archive`, { method: "POST" });
-      showToast("Entry moved to Archive.", "info");
-      await Promise.all([loadActiveEntries(), loadFeeds()]);
+      optimisticMoveSingleEntry(id, "active", archiveBtn);
       return;
     }
 
     const unarchiveBtn = e.target.closest(".btn-unarchive-entry");
     if (unarchiveBtn) {
       const id = Number(unarchiveBtn.dataset.id);
-      await apiFetch(`/api/entries/${id}/unarchive`, { method: "POST" });
-      showToast("Entry restored to Ranked Feed.", "info");
-      await Promise.all([loadArchivedEntries(), loadFeeds()]);
+      optimisticMoveSingleEntry(id, "archive", unarchiveBtn);
       return;
     }
 
@@ -2873,6 +3463,7 @@ function initEventListeners() {
       resetNewScoreLevels();
       syncNewQueryTypeUI();
       newQueryForm.classList.add("hidden");
+      state.dirtyTabs.archive = true;
       await loadQueries();
       await loadActiveEntries();
       await loadSettings();
@@ -2893,6 +3484,7 @@ function initEventListeners() {
         method: "PUT",
         body: JSON.stringify({ enabled }),
       });
+      state.dirtyTabs.archive = true;
       await loadQueries();
       await loadActiveEntries();
       showToast(`Query ${enabled ? "enabled" : "disabled"} — rankings updated.`, "info");
@@ -2906,6 +3498,7 @@ function initEventListeners() {
         method: "PUT",
         body: JSON.stringify({ weight }),
       });
+      state.dirtyTabs.archive = true;
       await loadQueries();
       await loadActiveEntries();
       showToast(`Updated weight to ${weight} — rankings recalculated!`, "success");
@@ -2953,6 +3546,7 @@ function initEventListeners() {
     if (delQueryBtn) {
       const id = Number(delQueryBtn.dataset.id);
       await apiFetch(`/api/queries/${id}`, { method: "DELETE" });
+      state.dirtyTabs.archive = true;
       await loadQueries();
       await loadActiveEntries();
       await loadSettings();
@@ -3005,6 +3599,7 @@ function initEventListeners() {
           criteria,
         }),
       });
+      state.dirtyTabs.archive = true;
       await loadQueries();
       await loadActiveEntries();
       showToast("Saved Jev query & updated rankings!", "success");

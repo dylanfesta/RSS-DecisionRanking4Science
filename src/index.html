@@ -205,7 +205,7 @@
           <div class="info-panel-card">
             <div class="info-card-title-row">
               <strong>⚛ 3. About SmartRSSReader</strong>
-              <span class="badge badge-muted" id="app-version-badge">v0.1.0-alpha.5 Tauri</span>
+              <span class="badge badge-muted" id="app-version-badge">v0.1.0-alpha.6 Tauri</span>
             </div>
             <ul class="about-feature-list">
               <li>
@@ -310,7 +310,7 @@
         </div>
 
         <div class="toolbar-subrow">
-          <div id="refresh-summary-banner" class="refresh-banner hidden"></div>
+          <div id="refresh-summary-banner" class="refresh-banner hidden" role="status"></div>
           <div class="bulk-archive-controls">
             <label for="bulk-threshold-input" class="muted-label">Archive active entries below:</label>
             <input type="number" id="bulk-threshold-input" class="input input-xs" value="35" min="-100" max="100" step="5" />
@@ -706,7 +706,7 @@
           <div class="card form-card max-w-md">
             <div class="split-header-sm" style="margin-bottom: 0.45rem;">
               <h2 style="margin: 0;">Data &amp; AI Skills Folder</h2>
-              <span class="badge badge-muted" id="settings-version-badge">v0.1.0-alpha.5</span>
+              <span class="badge badge-muted" id="settings-version-badge">v0.1.0-alpha.6</span>
             </div>
             <p class="section-desc" style="margin-bottom: 0.85rem;">
               Configure the folder where SmartRSSReader stores <code>smart_rss.db</code>, <code>secrets.enc</code>, and provisions the local AI skills (<code>.agents/skills/</code>, <code>AGENTS.md</code>, and <code>./smart-rss</code>).
@@ -977,6 +977,62 @@
         <button type="button" class="btn btn-secondary" id="btn-conflict-no" autofocus>No, Keep Existing</button>
         <button type="button" class="btn btn-outline" id="btn-conflict-override-all">Override All</button>
         <button type="button" class="btn btn-ghost" id="btn-conflict-cancel">Cancel Import</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- LOCKED FEED UPDATE & JEV RANKING PROGRESS DIALOG -->
+  <dialog id="feed-update-dialog" class="modal-dialog modal-dialog-md" closedby="none" aria-labelledby="feed-update-modal-title">
+    <div class="modal-content feed-update-modal-content">
+      <div class="modal-header">
+        <h2 id="feed-update-modal-title">Updating RSS Feeds…</h2>
+        <span class="badge" id="feed-update-pct-badge">Checking…</span>
+      </div>
+
+      <div class="feed-update-discovery-pill" id="feed-update-discovery-pill">
+        <span id="feed-update-discovery-summary">Checking enabled journal feeds for new papers…</span>
+      </div>
+
+      <div class="feed-update-progress-block">
+        <label for="feed-update-progress" class="feed-update-phase-label" id="feed-update-phase-label">
+          Fetching RSS feeds…
+        </label>
+        <progress id="feed-update-progress" class="update-progress-bar"></progress>
+      </div>
+
+      <ul class="feed-update-steps" aria-label="Feed update stages">
+        <li id="step-row-feeds" data-state="active">
+          <span class="step-indicator" aria-hidden="true">●</span>
+          <span class="step-name">1. Fetch RSS Feeds</span>
+          <span class="step-stat" id="step-stat-feeds">Starting…</span>
+        </li>
+        <li id="step-row-abstracts" data-state="pending">
+          <span class="step-indicator" aria-hidden="true">○</span>
+          <span class="step-name">2. Check &amp; Enrich Abstracts</span>
+          <span class="step-stat" id="step-stat-abstracts">Waiting</span>
+        </li>
+        <li id="step-row-jev" data-state="pending">
+          <span class="step-indicator" aria-hidden="true">○</span>
+          <span class="step-name">3. Rank Relevance with Jev</span>
+          <span class="step-stat" id="step-stat-jev">Waiting</span>
+        </li>
+      </ul>
+
+      <div class="feed-update-current-item" id="feed-update-current-item"></div>
+
+      <div class="modal-actions feed-update-actions">
+        <span class="muted-label feed-update-lock-note" id="feed-update-lock-note">
+          View is locked until ranking finishes so entries don't reorder mid-read.
+        </span>
+        <button
+          type="button"
+          class="btn btn-sm btn-secondary"
+          id="btn-cancel-feed-update"
+          aria-describedby="feed-update-lock-note"
+          autofocus
+        >
+          Cancel
+        </button>
       </div>
     </div>
   </dialog>

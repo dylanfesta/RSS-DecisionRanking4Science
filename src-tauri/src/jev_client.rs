@@ -1041,6 +1041,12 @@ pub async fn fetch_provider_models(
     Ok((models, source))
 }
 
+pub fn build_jev_http_client(
+    provider_cfg: &ActiveProviderConfig,
+) -> Result<reqwest::Client, String> {
+    build_http_client_for_url(&provider_cfg.api_url, Duration::from_secs(35))
+}
+
 pub async fn call_provider_decisions(
     state: &Value,
     questions: &Value,
@@ -1051,6 +1057,17 @@ pub async fn call_provider_decisions(
 }
 
 pub async fn call_jev_decisions(
+    state: &Value,
+    questions: &Value,
+    api_key: &str,
+    provider_cfg: &ActiveProviderConfig,
+) -> Result<Value, String> {
+    let client = build_http_client_for_url(&provider_cfg.api_url, Duration::from_secs(30))?;
+    call_jev_decisions_with_client(&client, state, questions, api_key, provider_cfg).await
+}
+
+pub async fn call_jev_decisions_with_client(
+    client: &reqwest::Client,
     state: &Value,
     questions: &Value,
     api_key: &str,
@@ -1090,8 +1107,6 @@ pub async fn call_jev_decisions(
             "questions": questions,
         })
     };
-
-    let client = build_http_client_for_url(endpoint, Duration::from_secs(30))?;
 
     let mut req = client
         .post(endpoint)
@@ -1191,6 +1206,17 @@ pub async fn evaluate_entry_queries_with_provider(
     api_key: &str,
     provider_cfg: &ActiveProviderConfig,
 ) -> Result<HashMap<i64, Value>, String> {
+    let client = build_jev_http_client(provider_cfg)?;
+    evaluate_entry_queries_with_client(&client, entry, queries, api_key, provider_cfg).await
+}
+
+pub async fn evaluate_entry_queries_with_client(
+    client: &reqwest::Client,
+    entry: &Value,
+    queries: &[Value],
+    api_key: &str,
+    provider_cfg: &ActiveProviderConfig,
+) -> Result<HashMap<i64, Value>, String> {
     let active_queries: Vec<&Value> = queries
         .iter()
         .filter(|q| {
@@ -1215,9 +1241,14 @@ pub async fn evaluate_entry_queries_with_provider(
         query_by_key.insert(key, q);
     }
 
-    let answers =
-        call_provider_decisions(&state, &Value::Object(questions_map), api_key, provider_cfg)
-            .await?;
+    let answers = call_jev_decisions_with_client(
+        client,
+        &state,
+        &Value::Object(questions_map),
+        api_key,
+        provider_cfg,
+    )
+    .await?;
     let mut results = HashMap::new();
 
     for (key, q) in query_by_key {

@@ -1,8 +1,10 @@
-use crate::abstract_enricher::{enrich_entries_missing_abstracts, EnricherEndpoints};
+use crate::abstract_enricher::{
+    count_entries_needing_enrichment, enrich_entries_missing_abstracts, EnricherEndpoints,
+};
 use crate::config_toml::{
     apply_toml_import, export_to_toml_string, preview_toml_import, ImportApplyOptions,
 };
-use crate::database::Database;
+use crate::database::{Database, CURRENT_ENRICHER_VERSION};
 use crate::jev_client::{
     get_provider_spec, list_providers_json, normalize_wire_format, resolve_active_provider_config,
 };
@@ -232,6 +234,58 @@ impl AgentAPI {
             "counts": counts,
         }))
     }
+
+    pub async fn enrich_stored_entries(
+        &self,
+        status: &str,
+        feed_id: Option<i64>,
+    ) -> Result<Value, String> {
+        let endpoints = EnricherEndpoints::default();
+        let mut batch = self
+            .db
+            .get_entries_for_abstract_enrichment(status, feed_id, None)?;
+        let orig_map: Vec<(i64, String)> = batch
+            .iter()
+            .map(|e| {
+                (
+                    e.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                    e.get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        let candidates = count_entries_needing_enrichment(&batch, &endpoints);
+        let enriched_count = enrich_entries_missing_abstracts(&mut batch, &endpoints).await;
+
+        let mut checked_ids = Vec::with_capacity(orig_map.len());
+        let mut upgraded = Vec::new();
+        for (item, (eid, orig_sum)) in batch.iter().zip(orig_map.iter()) {
+            if *eid > 0 {
+                checked_ids.push(*eid);
+            }
+            let new_sum = item
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if *eid > 0 && !new_sum.is_empty() && new_sum != *orig_sum {
+                upgraded.push((*eid, new_sum));
+            }
+        }
+        self.db.apply_abstract_enrichment_upgrades(
+            &checked_ids,
+            &upgraded,
+            false,
+            CURRENT_ENRICHER_VERSION,
+        )?;
+        Ok(json!({
+            "candidates_checked": candidates,
+            "enriched_count": enriched_count,
+            "updated_entry_ids": upgraded.iter().map(|(id, _)| *id).collect::<Vec<i64>>(),
+        }))
+    }
 }
 
 #[derive(Parser, Debug)]
@@ -405,6 +459,13 @@ pub enum EntriesAction {
         search: Option<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
+    },
+    /// Re-fetch and enrich missing or standfirst abstracts for stored entries
+    Enrich {
+        #[arg(long, default_value = "active")]
+        status: String,
+        #[arg(long = "feed-id")]
+        feed_id: Option<i64>,
     },
     /// Delete all active and archived RSS entries to start over blank
     Reset,
@@ -775,6 +836,9 @@ pub async fn execute_cli_resource(
                     "entries": entries,
                     "counts": counts,
                 }))
+            }
+            EntriesAction::Enrich { status, feed_id } => {
+                api.enrich_stored_entries(&status, feed_id).await
             }
             EntriesAction::Reset => api.reset_all_entries(),
         },

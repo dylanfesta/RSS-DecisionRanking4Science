@@ -6,6 +6,7 @@ use quick_xml::Reader;
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
+use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const USER_AGENT: &str = concat!(
@@ -21,7 +22,25 @@ pub fn unescape_html_entities(input: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&apos;", "'")
-        .replace("&nbsp;", " ");
+        .replace("&nbsp;", " ")
+        .replace("&thinsp;", " ")
+        .replace("&ensp;", " ")
+        .replace("&emsp;", " ")
+        .replace("&mdash;", "—")
+        .replace("&ndash;", "–")
+        .replace("&minus;", "−")
+        .replace("&rsquo;", "’")
+        .replace("&lsquo;", "‘")
+        .replace("&rdquo;", "”")
+        .replace("&ldquo;", "“")
+        .replace("&hellip;", "…")
+        .replace("&times;", "×")
+        .replace("&plusmn;", "±")
+        .replace("&deg;", "°")
+        .replace("&micro;", "µ")
+        .replace("&le;", "≤")
+        .replace("&ge;", "≥")
+        .replace("&ne;", "≠");
 
     if s.contains("&#") {
         if let Ok(re_dec) = Regex::new(r"&#(\d+);") {
@@ -122,7 +141,6 @@ struct RawEntryItem {
     title: String,
     link: String,
     authors: Vec<String>,
-    author_fallback: String,
     published: String,
     updated: String,
     summary: String,
@@ -163,6 +181,7 @@ pub fn parse_feed_content(
     let mut tag_stack: Vec<String> = Vec::new();
     let mut current_item: Option<RawEntryItem> = None;
     let mut in_author_block = false;
+    let mut saw_nested_author_name = false;
     let mut current_text = String::new();
 
     loop {
@@ -179,8 +198,11 @@ pub fn parse_feed_content(
 
                 if tag == "item" || tag == "entry" {
                     current_item = Some(RawEntryItem::default());
-                } else if (tag == "author" || tag == "dc:creator") && current_item.is_some() {
+                } else if (tag == "author" || tag == "dc:creator" || tag == "dc_creator")
+                    && current_item.is_some()
+                {
                     in_author_block = true;
+                    saw_nested_author_name = false;
                 } else if tag == "link" {
                     // Check Atom <link href="..."/>
                     let mut href_val = String::new();
@@ -269,7 +291,7 @@ pub fn parse_feed_content(
                                 item.extra_doi = text_val;
                             }
                         }
-                        "title" => {
+                        "title" | "dc:title" | "dc_title" => {
                             if item.title.is_empty() && !text_val.is_empty() {
                                 item.title = text_val;
                             }
@@ -282,18 +304,18 @@ pub fn parse_feed_content(
                         "name" if in_author_block => {
                             if !text_val.is_empty() {
                                 item.authors.push(clean_html_text(&text_val));
+                                saw_nested_author_name = true;
                             }
                         }
                         "author" | "dc:creator" | "dc_creator" => {
-                            in_author_block = false;
-                            if !text_val.is_empty() && item.authors.is_empty() {
-                                if item.author_fallback.is_empty() {
-                                    item.author_fallback = clean_html_text(&text_val);
-                                } else {
-                                    item.authors.push(item.author_fallback.clone());
-                                    item.authors.push(clean_html_text(&text_val));
+                            if !saw_nested_author_name && !text_val.is_empty() {
+                                let cleaned = clean_html_text(&text_val);
+                                if !cleaned.is_empty() {
+                                    item.authors.push(cleaned);
                                 }
                             }
+                            in_author_block = false;
+                            saw_nested_author_name = false;
                         }
                         "pubdate" | "published" | "dc:date" | "dc_date" => {
                             if item.published.is_empty() && !text_val.is_empty() {
@@ -378,19 +400,15 @@ pub fn parse_feed_content(
         };
         let link = item.link.trim().to_string();
 
-        let authors = if !item.authors.is_empty() {
-            let names: Vec<String> = item
-                .authors
-                .into_iter()
-                .filter(|n| !n.trim().is_empty())
-                .collect();
-            if names.len() > 8 {
-                format!("{} et al.", names[..8].join(", "))
-            } else {
-                names.join(", ")
-            }
+        let names: Vec<String> = item
+            .authors
+            .into_iter()
+            .filter(|n| !n.trim().is_empty())
+            .collect();
+        let authors = if names.len() > 8 {
+            format!("{} et al.", names[..8].join(", "))
         } else {
-            item.author_fallback
+            names.join(", ")
         };
 
         let summary_source = if !item.content.is_empty() {
@@ -472,14 +490,31 @@ pub async fn fetch_and_parse_feed(
         || lower_url.starts_with("http://[::1]")
         || lower_url.starts_with("https://[::1]");
 
-    let mut builder = reqwest::Client::builder()
-        .user_agent(USER_AGENT)
-        .timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::limited(10));
-    if is_loopback {
-        builder = builder.no_proxy();
-    }
-    let client = builder.build().map_err(|e| e.to_string())?;
+    static STANDARD_RSS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static LOOPBACK_RSS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+
+    let client = if is_loopback {
+        LOOPBACK_RSS_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .no_proxy()
+                .build()
+                .expect("Failed to initialize loopback RSS HTTP client")
+        })
+    } else {
+        STANDARD_RSS_CLIENT.get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent(USER_AGENT)
+                .connect_timeout(Duration::from_secs(8))
+                .timeout(Duration::from_secs(20))
+                .redirect(reqwest::redirect::Policy::limited(10))
+                .build()
+                .expect("Failed to initialize standard RSS HTTP client")
+        })
+    };
 
     let resp = client
         .get(clean_url)

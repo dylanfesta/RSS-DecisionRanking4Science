@@ -742,6 +742,12 @@ details:not([open])::details-content {
   grid-template-columns: 96px 1fr auto;
   gap: 1.1rem;
   align-items: start;
+  contain: layout style paint;
+}
+
+.entry-card:nth-child(n + 6) {
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 15rem;
 }
 
 .score-badge-col {
@@ -980,36 +986,48 @@ details:not([open])::details-content {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 0.9rem;
+  gap: 0.55rem;
+  margin-top: 0.45rem;
 }
 
-.entry-abstract-toggle {
-  background: none;
-  border: none;
-  padding: 0;
-  font: inherit;
-  font-size: 0.82rem;
-  color: var(--primary);
-  cursor: pointer;
-  user-select: none;
-  font-weight: 500;
-}
-
-.entry-abstract-toggle:hover {
-  color: var(--primary-hover);
-  text-decoration: underline;
-}
-
+.entry-abstract-toggle,
 .entry-paper-link {
-  font-size: 0.82rem;
-  font-weight: 500;
-  color: var(--primary);
   text-decoration: none;
+  user-select: none;
+}
+
+.entry-abstract-toggle[aria-expanded="true"] {
+  background: var(--primary-soft);
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+
+.entry-abstract-toggle[aria-expanded="true"]:hover:not(:disabled) {
+  background: var(--primary-soft);
+  border-color: var(--primary);
 }
 
 .entry-paper-link:hover {
-  color: var(--primary-hover);
-  text-decoration: underline;
+  text-decoration: none;
+  border-color: var(--primary-border);
+  color: var(--primary);
+}
+
+.entry-footer-icon {
+  flex-shrink: 0;
+  opacity: 0.85;
+  pointer-events: none;
+}
+
+.entry-abstract-chevron {
+  flex-shrink: 0;
+  opacity: 0.75;
+  pointer-events: none;
+  transition: transform 0.15s ease;
+}
+
+.entry-abstract-toggle[aria-expanded="true"] .entry-abstract-chevron {
+  transform: rotate(90deg);
 }
 
 .entry-abstract-text {
@@ -1254,7 +1272,8 @@ dialog:modal {
   overscroll-behavior: contain;
 }
 
-dialog:modal {
+dialog::backdrop {
+  overflow: hidden;
   overscroll-behavior: contain;
 }
 
@@ -1266,6 +1285,10 @@ dialog:modal {
   padding: 0;
   width: min(460px, 92vw);
   box-shadow: 0 20px 25px -5px rgba(0, 0, 0, 0.45);
+}
+
+.modal-dialog.modal-dialog-md {
+  width: min(540px, 94vw);
 }
 
 .modal-dialog.modal-dialog-lg {
@@ -2070,4 +2093,168 @@ textarea[aria-invalid="true"]:focus-visible {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
+}
+
+/* Feed Update Progress Modal & Native <progress> Styling */
+.feed-update-discovery-pill {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  padding: 0.55rem 0.8rem;
+  margin-bottom: 0.9rem;
+  border-radius: var(--radius-sm);
+  background: var(--primary-soft);
+  border: 1px solid var(--primary-border);
+  color: var(--text);
+  font-size: 0.86rem;
+  font-weight: 600;
+}
+
+.feed-update-progress-block {
+  display: flex;
+  flex-direction: column;
+  gap: 0.4rem;
+  margin-bottom: 0.95rem;
+}
+
+.feed-update-phase-label {
+  font-size: 0.83rem;
+  font-weight: 600;
+  color: var(--text);
+}
+
+progress.update-progress-bar {
+  appearance: none;
+  border: 0 solid;
+  overflow: clip;
+  container-type: inline-size;
+  inline-size: 100%;
+  block-size: 0.7rem;
+  --progress-bar-radius: 1e5px;
+  --progress-bar-track: var(--surface-alt);
+  --progress-bar-fill: var(--primary);
+  --progress-bar-indeterminate-size: 32%;
+  --progress-bar-indeterminate-animation-duration: 1.4s;
+  border-radius: var(--progress-bar-radius);
+  background: var(--progress-bar-track);
+  box-shadow: inset 0 1px 2px rgb(0 0 0 / 0.18);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  progress.update-progress-bar {
+    --progress-bar-indeterminate-animation-duration: 10s;
+  }
+}
+
+progress.update-progress-bar:indeterminate {
+  --progress-bar-animation: var(
+    --progress-bar-indeterminate-animation,
+    progress-bar-indeterminate var(--progress-bar-indeterminate-animation-duration) infinite linear
+  );
+}
+
+progress.update-progress-bar:dir(rtl) {
+  --progress-bar-indeterminate-animation: progress-bar-indeterminate
+    var(--progress-bar-indeterminate-animation-duration) infinite linear reverse;
+}
+
+progress.update-progress-bar::-webkit-progress-bar {
+  background: transparent;
+}
+
+progress.update-progress-bar::-webkit-progress-value {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.22s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+progress.update-progress-bar::-moz-progress-bar {
+  background: var(--progress-bar-fill);
+  border-radius: var(--progress-bar-radius);
+  transition: inline-size 0.22s ease;
+  animation: var(--progress-bar-animation, revert-rule);
+}
+
+@keyframes progress-bar-indeterminate {
+  from,
+  to {
+    inline-size: var(--progress-bar-indeterminate-size);
+    margin-right: auto;
+  }
+  from {
+    translate: -100%;
+  }
+  to {
+    translate: 100cqi;
+  }
+}
+
+.feed-update-steps {
+  list-style: none;
+  margin: 0 0 0.75rem 0;
+  padding: 0.55rem 0.75rem;
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  font-size: 0.82rem;
+}
+
+.feed-update-steps li {
+  display: grid;
+  grid-template-columns: 1.1rem 1fr auto;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--text-muted);
+}
+
+.feed-update-steps li[data-state="active"] {
+  color: var(--text);
+  font-weight: 600;
+}
+
+.feed-update-steps li[data-state="active"] .step-indicator {
+  color: var(--primary);
+}
+
+.feed-update-steps li[data-state="done"] {
+  color: var(--text);
+}
+
+.feed-update-steps li[data-state="done"] .step-indicator {
+  color: var(--success);
+}
+
+.feed-update-steps .step-stat {
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+  color: var(--text-muted);
+}
+
+.feed-update-steps li[data-state="active"] .step-stat {
+  color: var(--primary);
+}
+
+.feed-update-current-item {
+  min-block-size: 1.3rem;
+  font-size: 0.78rem;
+  color: var(--text-faint);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.feed-update-actions {
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: nowrap;
+  gap: 0.75rem;
+}
+
+.feed-update-lock-note {
+  font-size: 0.77rem;
+  line-height: 1.35;
 }
