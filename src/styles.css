@@ -403,18 +403,43 @@ details:not([open])::details-content {
 /* Navigation */
 .main-nav {
   display: flex;
-  gap: 0.25rem;
+  align-items: stretch;
+  flex-wrap: nowrap;
+  gap: 0.2rem;
   padding: 0 1.75rem;
   background: var(--surface);
   border-bottom: 1px solid var(--border);
   overflow-x: auto;
+  scroll-padding-inline: 1rem;
+}
+
+.nav-rankings-group {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 0.15rem;
+  flex-shrink: 0;
+}
+
+.nav-rankings-group::after {
+  content: "";
+  align-self: center;
+  block-size: 1.2rem;
+  border-inline-end: 1px solid var(--border-strong);
+  margin-inline: 0.25rem 0.2rem;
+}
+
+.nav-rankings-list {
+  display: inline-flex;
+  align-items: stretch;
+  gap: 0.15rem;
 }
 
 .nav-tab {
   background: transparent;
   border: none;
   border-bottom: 2px solid transparent;
-  padding: 0.8rem 1.1rem;
+  padding: 0.8rem 1rem;
+  font-family: inherit;
   font-size: 0.92rem;
   font-weight: 600;
   color: var(--text-muted);
@@ -423,15 +448,58 @@ details:not([open])::details-content {
   align-items: center;
   gap: 0.45rem;
   white-space: nowrap;
+  flex-shrink: 0;
+  transition: color 0.14s, border-color 0.14s;
 }
 
 .nav-tab:hover {
   color: var(--text);
 }
 
-.nav-tab.active {
+.nav-tab:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: -2px;
+  border-radius: var(--radius-sm);
+}
+
+.nav-tab.active,
+.nav-tab[aria-current="page"] {
   color: var(--primary);
   border-bottom-color: var(--primary);
+}
+
+.btn-nav-add-ranking {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 1.6rem;
+  min-block-size: 1.6rem;
+  margin-inline: 0.1rem;
+  padding: 0;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: transparent;
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 1.05rem;
+  font-weight: 600;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s, background 0.14s, border-color 0.14s;
+}
+
+.btn-nav-add-ranking:hover,
+.btn-nav-add-ranking[aria-expanded="true"] {
+  color: var(--primary);
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.btn-nav-add-ranking:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
 }
 
 .badge {
@@ -935,6 +1003,8 @@ details:not([open])::details-content {
   padding: 0.08rem 0.45rem;
   border-radius: 4px;
   text-transform: uppercase;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   margin-right: 0.35rem;
 }
 
@@ -2257,4 +2327,268 @@ progress.update-progress-bar::-moz-progress-bar {
 .feed-update-lock-note {
   font-size: 0.77rem;
   line-height: 1.35;
+}
+
+/* ============================================================================
+   Multi-Ranking Subset Configuration Panel
+   ============================================================================ */
+.ranking-config-card {
+  padding: 0.95rem 1.15rem;
+  margin-bottom: 1rem;
+  border-color: var(--primary-border);
+  background: var(--surface);
+}
+
+.ranking-name-row {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.ranking-quick-btns {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex-wrap: wrap;
+}
+
+.ranking-config-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  flex-wrap: wrap;
+}
+
+.ranking-config-title-wrap {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+
+.ranking-title-editable {
+  cursor: pointer;
+  border-bottom: 1px dashed transparent;
+  transition: border-color 0.14s, color 0.14s;
+}
+
+.ranking-title-editable:hover {
+  border-bottom-color: var(--primary);
+  color: var(--primary);
+}
+
+.ranking-rename-inline {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.4rem;
+  flex: 1;
+  max-width: 420px;
+}
+
+.ranking-rename-inline .input {
+  min-width: 160px;
+  flex: 1;
+}
+
+.ranking-queries-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  margin-top: 0.55rem;
+}
+
+.ranking-query-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.48rem;
+  padding: 0.4rem 0.7rem;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-strong);
+  background: var(--bg);
+  color: var(--text);
+  font-size: 0.82rem;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.14s, background 0.14s;
+}
+
+.ranking-query-chip:hover,
+.ranking-query-chip:has(input:focus-visible) {
+  border-color: var(--primary);
+}
+
+.ranking-query-chip.is-selected,
+.ranking-query-chip:has(input:checked) {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+}
+
+.ranking-query-chip.is-disabled {
+  opacity: 0.65;
+}
+
+.ranking-query-chip .chip-name {
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ranking-query-chip .chip-meta {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.75rem;
+  font-weight: 700;
+  color: var(--text-muted);
+}
+
+.ranking-query-chip .chip-meta.penalty {
+  color: var(--danger);
+}
+
+/* ============================================================================
+   Text Query Type Badges & Encircled Question Mark (?) Help Buttons
+   ============================================================================ */
+.type-badge.text_author {
+  background: var(--success-soft);
+  color: var(--success);
+  border: 1px solid var(--success-border);
+}
+
+.type-badge.text_title_abstract {
+  background: var(--primary-soft);
+  color: var(--primary);
+  border: 1px solid var(--primary-border);
+}
+
+.font-mono-input {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+  font-size: 0.87rem;
+}
+
+.btn-with-help-group {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.form-title-with-help {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.65rem;
+}
+
+.form-title-left {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  flex-wrap: wrap;
+}
+
+.label-with-help {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.45rem;
+  margin-bottom: 0.3rem;
+}
+
+.label-with-help label {
+  margin-bottom: 0;
+}
+
+.btn-help-circle {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-inline-size: 1.5rem;
+  min-block-size: 1.5rem;
+  padding: 0;
+  border-radius: 999px;
+  border: 1.5px solid var(--border-strong);
+  background: var(--surface-alt);
+  color: var(--text-muted);
+  font-family: inherit;
+  font-size: 0.8rem;
+  font-weight: 800;
+  line-height: 1;
+  cursor: pointer;
+  flex-shrink: 0;
+  transition: color 0.14s, background 0.14s, border-color 0.14s, transform 0.1s;
+}
+
+.btn-help-circle:hover {
+  color: #ffffff;
+  background: var(--primary);
+  border-color: var(--primary);
+}
+
+.btn-help-circle:focus-visible {
+  outline: 2px solid var(--primary);
+  outline-offset: 2px;
+}
+
+.help-modal-content {
+  max-block-size: min(85vh, 760px);
+  overflow-y: auto;
+}
+
+.help-section-card {
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  padding: 0.85rem 1rem;
+  margin-bottom: 0.85rem;
+}
+
+.help-section-card h3 {
+  margin: 0 0 0.35rem;
+  font-size: 0.95rem;
+}
+
+.help-syntax-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.81rem;
+  text-align: left;
+}
+
+.help-syntax-table th {
+  padding: 0.38rem 0.55rem;
+  border-bottom: 1px solid var(--border-strong);
+  color: var(--text-muted);
+  font-size: 0.73rem;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+}
+
+.help-syntax-table td {
+  padding: 0.42rem 0.55rem;
+  border-bottom: 1px solid var(--border);
+  vertical-align: top;
+}
+
+.help-syntax-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.help-syntax-table td:first-child {
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .help-syntax-table td:first-child {
+    white-space: normal;
+  }
+}
+
+.help-bullet-list {
+  margin: 0.35rem 0 0;
+  padding-left: 1.15rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  font-size: 0.83rem;
+  color: var(--text);
 }

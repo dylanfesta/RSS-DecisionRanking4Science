@@ -1,0 +1,72 @@
+site_name: RSS-DecisionRanking4Science
+site_description: Local Scientific Journal RSS Reader & Relevance Ranker powered by Decision Models & Fast Local Text Queries
+site_url: https://dylanfesta.github.io/RSS-DecisionRanking4Science/
+repo_url: https://github.com/dylanfesta/RSS-DecisionRanking4Science
+repo_name: dylanfesta/RSS-DecisionRanking4Science
+edit_uri: edit/main/docs/
+
+theme:
+  name: material
+  logo: assets/logo.svg
+  favicon: assets/logo.svg
+  palette:
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: blue
+      accent: indigo
+      toggle:
+        icon: material/weather-night
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: blue
+      accent: indigo
+      toggle:
+        icon: material/weather-sunny
+        name: Switch to dark mode
+  features:
+    - navigation.sections
+    - navigation.expand
+    - navigation.top
+    - navigation.footer
+    - toc.follow
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.tabs.link
+
+markdown_extensions:
+  - admonition
+  - tables
+  - attr_list
+  - md_in_html
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.inlinehilite
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.tabbed:
+      alternate_style: true
+  - pymdownx.arithmatex:
+      generic: true
+  - pymdownx.superfences:
+      custom_fences:
+        - name: mermaid
+          class: mermaid
+          format: !!python/name:pymdownx.superfences.fence_code_format
+
+extra_javascript:
+  - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js
+
+nav:
+  - Overview: index.md
+  - Getting Started:
+      - Installation: installation.md
+      - First 5 Minutes: getting-started.md
+  - User Guide:
+      - Feeds, Tags & Abstracts: feeds-and-enrichment.md
+      - Queries & Scoring: queries-and-scoring.md
+      - Multi-Ranking & Archive: rankings-and-archive.md
+  - Automation & Reference:
+      - AI Agents, CLI & TOML: ai-agents-cli-and-toml.md

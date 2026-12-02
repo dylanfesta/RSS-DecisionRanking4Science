@@ -1,9 +1,13 @@
-//! Human-readable TOML import/export for SmartRSSReader feeds (with tags) and Jev filter rules.
+//! Human-readable TOML import/export for RSS-DecisionRanking4Science feeds (with tags), Decision & Text filter rules, and Multi-Ranking tabs.
 
 use crate::database::{utc_now_iso, Database};
+use crate::text_query::{
+    is_text_query_type, is_valid_query_type, normalize_query_type_alias,
+    validate_text_query_by_type,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct NormalizedFeed {
@@ -30,6 +34,16 @@ pub struct NormalizedRule {
     pub levels: Option<Vec<String>>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NormalizedRanking {
+    pub name: String,
+    #[serde(default)]
+    pub default: bool,
+    #[serde(default)]
+    pub all_rules: bool,
+    pub rules: Vec<String>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 pub struct FeedConflict {
     pub key: String,
@@ -45,13 +59,23 @@ pub struct RuleConflict {
 }
 
 #[derive(Debug, Clone, Serialize)]
+pub struct RankingConflict {
+    pub key: String,
+    pub existing: Value,
+    pub incoming: NormalizedRanking,
+}
+
+#[derive(Debug, Clone, Serialize)]
 pub struct ImportPreview {
     pub total_feeds: usize,
     pub total_rules: usize,
+    pub total_rankings: usize,
     pub new_feeds: Vec<NormalizedFeed>,
     pub conflicting_feeds: Vec<FeedConflict>,
     pub new_rules: Vec<NormalizedRule>,
     pub conflicting_rules: Vec<RuleConflict>,
+    pub new_rankings: Vec<NormalizedRanking>,
+    pub conflicting_rankings: Vec<RankingConflict>,
     pub has_conflicts: bool,
     pub conflict_count: usize,
 }
@@ -61,6 +85,7 @@ pub struct ImportApplyOptions {
     pub override_all: bool,
     pub override_feed_urls: HashSet<String>,
     pub override_rule_names: HashSet<String>,
+    pub override_ranking_names: HashSet<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,6 +96,9 @@ pub struct ImportSummary {
     pub rules_added: usize,
     pub rules_overridden: usize,
     pub rules_skipped: usize,
+    pub rankings_added: usize,
+    pub rankings_overridden: usize,
+    pub rankings_skipped: usize,
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,6 +110,8 @@ struct RawTomlConfig {
     feeds: Vec<RawTomlFeed>,
     #[serde(default, alias = "queries", alias = "filters")]
     rules: Vec<RawTomlRule>,
+    #[serde(default)]
+    rankings: Vec<RawTomlRanking>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -106,6 +136,7 @@ struct RawTomlRule {
     weight: f64,
     #[serde(default = "default_true")]
     enabled: bool,
+    #[serde(alias = "query", alias = "expression", alias = "pattern")]
     instructions: String,
     #[serde(default, alias = "true_desc")]
     true_description: Option<String>,
@@ -115,6 +146,17 @@ struct RawTomlRule {
     levels: Option<Vec<String>>,
     #[serde(default)]
     criteria: Option<toml::Value>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RawTomlRanking {
+    name: String,
+    #[serde(default, alias = "is_default")]
+    default: bool,
+    #[serde(default, alias = "use_all_queries", alias = "all_queries")]
+    all_rules: bool,
+    #[serde(default, alias = "queries", alias = "query_names")]
+    rules: Vec<String>,
 }
 
 fn default_true() -> bool {
@@ -146,19 +188,49 @@ fn format_inline_string_array(items: &[String]) -> String {
 }
 
 pub fn export_to_toml_string(db: &Database) -> Result<(String, usize, usize), String> {
+    let (toml_text, f_cnt, q_cnt, _r_cnt) = export_to_toml_with_counts(db)?;
+    Ok((toml_text, f_cnt, q_cnt))
+}
+
+pub fn export_to_toml_with_counts(
+    db: &Database,
+) -> Result<(String, usize, usize, usize), String> {
     let feeds = db.list_feeds()?;
     let queries = db.list_queries(false)?;
-    Ok(serialize_feeds_and_queries_to_toml(&feeds, &queries))
+    let mut rankings = Vec::new();
+    if db.is_default_ranking_customized()? {
+        rankings.push(db.get_default_ranking()?);
+    }
+    rankings.extend(db.list_rankings()?);
+    let r_cnt = rankings
+        .iter()
+        .filter(|r| {
+            r.get("name")
+                .and_then(|v| v.as_str())
+                .map(|s| !s.trim().is_empty())
+                .unwrap_or(false)
+        })
+        .count();
+    let (toml_text, f_cnt, q_cnt) = serialize_config_to_toml(&feeds, &queries, &rankings);
+    Ok((toml_text, f_cnt, q_cnt, r_cnt))
 }
 
 pub fn serialize_feeds_and_queries_to_toml(
     feeds: &[Value],
     queries: &[Value],
 ) -> (String, usize, usize) {
+    serialize_config_to_toml(feeds, queries, &[])
+}
+
+pub fn serialize_config_to_toml(
+    feeds: &[Value],
+    queries: &[Value],
+    rankings: &[Value],
+) -> (String, usize, usize) {
     let now = utc_now_iso();
 
     let mut out = String::new();
-    out.push_str("# SmartRSSReader Configuration — RSS Feeds & Jev Filter Rules\n");
+    out.push_str("# RSS-DecisionRanking4Science Configuration — RSS Feeds, Filter Rules & Rankings\n");
     out.push_str(&format!("# Exported at: {}\n", now));
     out.push_str("version = 1\n\n");
 
@@ -200,17 +272,25 @@ pub fn serialize_feeds_and_queries_to_toml(
 
     out.push('\n');
     out.push_str("# ==============================================================================\n");
-    out.push_str("# Jev Filter & Ranking Rules\n");
-    out.push_str("# - type = \"noul\"  -> Yes/No probability in [0.0, 1.0]\n");
-    out.push_str("# - type = \"score\" -> Ordered rubric levels from lowest [0] to highest [K-1]\n");
+    out.push_str("# Filter & Ranking Rules (Decision-Model AI & Fast Local Text Queries)\n");
+    out.push_str("# - type = \"noul\"                -> Decision Yes/No probability in [0.0, 1.0]\n");
+    out.push_str("# - type = \"score\"               -> Decision Ordered rubric levels [0..K-1]\n");
+    out.push_str("# - type = \"text_author\"         -> Fast local Author match (accent-invariant)\n");
+    out.push_str("# - type = \"text_title_abstract\" -> Fast local Title/Abstract wildcard/Boolean match\n");
     out.push_str("# - Positive weight boosts matching papers; negative weight penalizes them.\n");
     out.push_str("# ==============================================================================\n");
 
+    let mut qid_to_name: HashMap<i64, String> = HashMap::new();
     if queries.is_empty() {
         out.push_str("# (No filter rules configured)\n");
     } else {
         for q in queries {
             let name = q.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            if let Some(id) = q.get("id").and_then(|v| v.as_i64()) {
+                if !name.is_empty() {
+                    qid_to_name.insert(id, name.to_string());
+                }
+            }
             let qtype = q.get("query_type").and_then(|v| v.as_str()).unwrap_or("noul");
             let weight = q.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0);
             let enabled = q.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
@@ -239,13 +319,74 @@ pub fn serialize_feeds_and_queries_to_toml(
                     out.push_str(&format!("  {},\n", toml_str(lvl)));
                 }
                 out.push_str("]\n");
-            } else if let Some(obj) = criteria.and_then(|c| c.as_object()) {
-                if let Some(t) = obj.get("true").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                    out.push_str(&format!("true_description = {}\n", toml_str(t)));
+            } else if qtype == "noul" {
+                if let Some(obj) = criteria.and_then(|c| c.as_object()) {
+                    if let Some(t) = obj
+                        .get("true")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        out.push_str(&format!("true_description = {}\n", toml_str(t)));
+                    }
+                    if let Some(f) = obj
+                        .get("false")
+                        .and_then(|v| v.as_str())
+                        .filter(|s| !s.trim().is_empty())
+                    {
+                        out.push_str(&format!("false_description = {}\n", toml_str(f)));
+                    }
                 }
-                if let Some(f) = obj.get("false").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty()) {
-                    out.push_str(&format!("false_description = {}\n", toml_str(f)));
-                }
+            }
+        }
+    }
+
+    if !rankings.is_empty() {
+        out.push('\n');
+        out.push_str("# ==============================================================================\n");
+        out.push_str("# Custom Multi-Ranking Tabs (Subsets of Filter Rules)\n");
+        out.push_str("# ==============================================================================\n");
+
+        for r in rankings {
+            let rname = r.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
+            if rname.is_empty() {
+                continue;
+            }
+            let is_def = r
+                .get("is_default")
+                .or_else(|| r.get("default"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let use_all = r
+                .get("use_all_queries")
+                .or_else(|| r.get("all_rules"))
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
+            let rule_names: Vec<String> = if let Some(names_arr) = r.get("rule_names").and_then(|v| v.as_array()) {
+                names_arr
+                    .iter()
+                    .filter_map(|x| x.as_str().map(|s| s.to_string()))
+                    .collect()
+            } else {
+                r.get("query_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_i64().and_then(|id| qid_to_name.get(&id).cloned()))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            };
+
+            out.push('\n');
+            out.push_str("[[rankings]]\n");
+            out.push_str(&format!("name = {}\n", toml_str(rname)));
+            if is_def {
+                out.push_str("default = true\n");
+            }
+            if is_def && use_all {
+                out.push_str("all_rules = true\n");
+            } else {
+                out.push_str(&format!("rules = {}\n", format_inline_string_array(&rule_names)));
             }
         }
     }
@@ -256,6 +397,7 @@ pub fn serialize_feeds_and_queries_to_toml(
 pub struct ParsedConfig {
     pub feeds: Vec<NormalizedFeed>,
     pub rules: Vec<NormalizedRule>,
+    pub rankings: Vec<NormalizedRanking>,
 }
 
 pub fn parse_and_validate_toml(raw_toml: &str) -> Result<ParsedConfig, String> {
@@ -264,8 +406,8 @@ pub fn parse_and_validate_toml(raw_toml: &str) -> Result<ParsedConfig, String> {
         return Err("TOML content is empty.".to_string());
     }
 
-    let raw: RawTomlConfig = toml::from_str(trimmed)
-        .map_err(|e| format!("Invalid TOML syntax: {}", e))?;
+    let raw: RawTomlConfig =
+        toml::from_str(trimmed).map_err(|e| format!("Invalid TOML syntax: {}", e))?;
 
     let mut feeds = Vec::with_capacity(raw.feeds.len());
     let mut seen_urls = HashSet::new();
@@ -318,10 +460,10 @@ pub fn parse_and_validate_toml(raw_toml: &str) -> Result<ParsedConfig, String> {
                 name
             ));
         }
-        let qtype = rr.query_type.trim().to_lowercase();
-        if qtype != "noul" && qtype != "score" {
+        let qtype = normalize_query_type_alias(&rr.query_type).to_string();
+        if !is_valid_query_type(&qtype) {
             return Err(format!(
-                "Filter rule '{}' has invalid type '{}'. Expected 'noul' or 'score'.",
+                "Filter rule '{}' has invalid type '{}'. Expected 'noul', 'score', 'text_author', or 'text_title_abstract'.",
                 name, rr.query_type
             ));
         }
@@ -336,7 +478,21 @@ pub fn parse_and_validate_toml(raw_toml: &str) -> Result<ParsedConfig, String> {
             ));
         }
 
-        if qtype == "score" {
+        if is_text_query_type(&qtype) {
+            validate_text_query_by_type(&qtype, &instructions)
+                .map_err(|e| format!("Filter rule '{}': {}", name, e))?;
+            rules.push(NormalizedRule {
+                name,
+                query_type: qtype,
+                weight: rr.weight,
+                enabled: rr.enabled,
+                instructions,
+                criteria: json!({}),
+                true_description: None,
+                false_description: None,
+                levels: None,
+            });
+        } else if qtype == "score" {
             let mut raw_levels = rr.levels.unwrap_or_default();
             if raw_levels.is_empty() {
                 if let Some(toml::Value::Array(arr)) = rr.criteria {
@@ -418,17 +574,58 @@ pub fn parse_and_validate_toml(raw_toml: &str) -> Result<ParsedConfig, String> {
         }
     }
 
-    if feeds.is_empty() && rules.is_empty() {
-        return Err("TOML file contains neither [[feeds]] nor [[rules]].".to_string());
+    let mut rankings = Vec::with_capacity(raw.rankings.len());
+    let mut seen_ranking_names = HashSet::new();
+    let mut seen_default = false;
+    for (idx, rrk) in raw.rankings.into_iter().enumerate() {
+        let name = rrk.name.trim().to_string();
+        if name.is_empty() {
+            return Err(format!("Ranking #{} is missing a 'name'.", idx + 1));
+        }
+        if !seen_ranking_names.insert(name.to_lowercase()) {
+            return Err(format!(
+                "Duplicate ranking name in TOML file: '{}'. Please use unique ranking names.",
+                name
+            ));
+        }
+        if rrk.default {
+            if seen_default {
+                return Err("TOML file marks more than one [[rankings]] entry with default = true.".to_string());
+            }
+            seen_default = true;
+        }
+        let mut clean_rules = Vec::new();
+        let mut seen_r = HashSet::new();
+        for rname in rrk.rules {
+            let t = rname.trim().to_string();
+            if !t.is_empty() && seen_r.insert(t.to_lowercase()) {
+                clean_rules.push(t);
+            }
+        }
+        rankings.push(NormalizedRanking {
+            name,
+            default: rrk.default,
+            all_rules: rrk.all_rules,
+            rules: clean_rules,
+        });
     }
 
-    Ok(ParsedConfig { feeds, rules })
+    if feeds.is_empty() && rules.is_empty() && rankings.is_empty() {
+        return Err("TOML file contains neither [[feeds]], [[rules]], nor [[rankings]].".to_string());
+    }
+
+    Ok(ParsedConfig {
+        feeds,
+        rules,
+        rankings,
+    })
 }
 
 pub fn preview_toml_import(db: &Database, raw_toml: &str) -> Result<ImportPreview, String> {
     let parsed = parse_and_validate_toml(raw_toml)?;
     let total_feeds = parsed.feeds.len();
     let total_rules = parsed.rules.len();
+    let total_rankings = parsed.rankings.len();
 
     let mut new_feeds = Vec::new();
     let mut conflicting_feeds = Vec::new();
@@ -458,15 +655,107 @@ pub fn preview_toml_import(db: &Database, raw_toml: &str) -> Result<ImportPrevie
         }
     }
 
-    let conflict_count = conflicting_feeds.len() + conflicting_rules.len();
+    let mut new_rankings = Vec::new();
+    let mut conflicting_rankings = Vec::new();
+    if !parsed.rankings.is_empty() {
+        let all_queries = db.list_queries(false)?;
+        let qid_to_name: HashMap<i64, String> = all_queries
+            .iter()
+            .filter_map(|q| {
+                let id = q.get("id").and_then(|v| v.as_i64())?;
+                let name = q.get("name").and_then(|v| v.as_str())?.trim().to_string();
+                if name.is_empty() {
+                    None
+                } else {
+                    Some((id, name))
+                }
+            })
+            .collect();
+
+        let def_rk = db.get_default_ranking()?;
+        let def_name = def_rk["name"].as_str().unwrap_or("Default Ranking").to_string();
+        let def_customized = db.is_default_ranking_customized()?;
+
+        for ranking in parsed.rankings {
+            let targets_default = ranking.default || ranking.name.eq_ignore_ascii_case(&def_name);
+            if targets_default {
+                if def_customized || !ranking.default {
+                    let mut existing = def_rk.clone();
+                    let existing_rule_names: Vec<String> = existing
+                        .get("query_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_i64().and_then(|id| qid_to_name.get(&id).cloned()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(obj) = existing.as_object_mut() {
+                        obj.insert("rules".to_string(), json!(existing_rule_names));
+                    }
+                    conflicting_rankings.push(RankingConflict {
+                        key: ranking.name.trim().to_lowercase(),
+                        existing,
+                        incoming: ranking,
+                    });
+                } else if let Some(mut existing_custom) = db.get_ranking_by_name(&ranking.name)? {
+                    let existing_rule_names: Vec<String> = existing_custom
+                        .get("query_ids")
+                        .and_then(|v| v.as_array())
+                        .map(|arr| {
+                            arr.iter()
+                                .filter_map(|x| x.as_i64().and_then(|id| qid_to_name.get(&id).cloned()))
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    if let Some(obj) = existing_custom.as_object_mut() {
+                        obj.insert("rules".to_string(), json!(existing_rule_names));
+                    }
+                    conflicting_rankings.push(RankingConflict {
+                        key: ranking.name.trim().to_lowercase(),
+                        existing: existing_custom,
+                        incoming: ranking,
+                    });
+                } else {
+                    new_rankings.push(ranking);
+                }
+            } else if let Some(mut existing) = db.get_ranking_by_name(&ranking.name)? {
+                let existing_rule_names: Vec<String> = existing
+                    .get("query_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_i64().and_then(|id| qid_to_name.get(&id).cloned()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if let Some(obj) = existing.as_object_mut() {
+                    obj.insert("rules".to_string(), json!(existing_rule_names));
+                }
+                conflicting_rankings.push(RankingConflict {
+                    key: ranking.name.trim().to_lowercase(),
+                    existing,
+                    incoming: ranking,
+                });
+            } else {
+                new_rankings.push(ranking);
+            }
+        }
+    }
+
+    let conflict_count =
+        conflicting_feeds.len() + conflicting_rules.len() + conflicting_rankings.len();
 
     Ok(ImportPreview {
         total_feeds,
         total_rules,
+        total_rankings,
         new_feeds,
         conflicting_feeds,
         new_rules,
         conflicting_rules,
+        new_rankings,
+        conflicting_rankings,
         has_conflicts: conflict_count > 0,
         conflict_count,
     })
@@ -486,6 +775,9 @@ pub fn apply_toml_import(
         rules_added: 0,
         rules_overridden: 0,
         rules_skipped: 0,
+        rankings_added: 0,
+        rankings_overridden: 0,
+        rankings_skipped: 0,
     };
 
     for feed in parsed.feeds {
@@ -545,6 +837,76 @@ pub fn apply_toml_import(
                 rule.enabled,
             )?;
             summary.rules_added += 1;
+        }
+    }
+
+    if !parsed.rankings.is_empty() {
+        let all_queries = db.list_queries(false)?;
+        let mut name_to_qid: HashMap<String, i64> = HashMap::new();
+        for q in &all_queries {
+            if let (Some(n), Some(id)) = (
+                q.get("name").and_then(|v| v.as_str()),
+                q.get("id").and_then(|v| v.as_i64()),
+            ) {
+                name_to_qid.insert(n.trim().to_lowercase(), id);
+            }
+        }
+
+        let def_rk = db.get_default_ranking()?;
+        let def_name = def_rk["name"].as_str().unwrap_or("Default Ranking").to_string();
+        let def_customized = db.is_default_ranking_customized()?;
+
+        for ranking in parsed.rankings {
+            let key = ranking.name.trim().to_lowercase();
+            let resolved_qids: Vec<i64> = ranking
+                .rules
+                .iter()
+                .filter_map(|rn| name_to_qid.get(&rn.trim().to_lowercase()).copied())
+                .collect();
+
+            let targets_default = ranking.default || ranking.name.eq_ignore_ascii_case(&def_name);
+            if targets_default {
+                let custom_clash = db.get_ranking_by_name(&ranking.name)?;
+                let had_conflict = def_customized || !ranking.default || custom_clash.is_some();
+                if had_conflict {
+                    if opts.override_all
+                        || opts.override_ranking_names.contains(&key)
+                        || opts.override_ranking_names.contains(&def_name.to_lowercase())
+                    {
+                        if let Some(clash) = custom_clash {
+                            if let Some(cid) = clash.get("id").and_then(|v| v.as_i64()) {
+                                let _ = db.delete_ranking(cid);
+                            }
+                        }
+                        db.update_default_ranking(
+                            Some(&ranking.name),
+                            Some(&resolved_qids),
+                            Some(ranking.all_rules),
+                        )?;
+                        summary.rankings_overridden += 1;
+                    } else {
+                        summary.rankings_skipped += 1;
+                    }
+                } else {
+                    db.update_default_ranking(
+                        Some(&ranking.name),
+                        Some(&resolved_qids),
+                        Some(ranking.all_rules),
+                    )?;
+                    summary.rankings_added += 1;
+                }
+            } else if let Some(existing) = db.get_ranking_by_name(&ranking.name)? {
+                if opts.override_all || opts.override_ranking_names.contains(&key) {
+                    let rid = existing["id"].as_i64().unwrap_or(0);
+                    db.update_ranking(rid, Some(&ranking.name), Some(&resolved_qids), None)?;
+                    summary.rankings_overridden += 1;
+                } else {
+                    summary.rankings_skipped += 1;
+                }
+            } else {
+                db.create_ranking(&ranking.name, &resolved_qids)?;
+                summary.rankings_added += 1;
+            }
         }
     }
 

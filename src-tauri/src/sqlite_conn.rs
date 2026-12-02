@@ -201,7 +201,7 @@ impl SqliteConn {
             return Err(self.err_msg());
         }
 
-        let res = unsafe {
+        unsafe {
             if let Err(e) = Self::bind_params(stmt, params) {
                 ffi::sqlite3_finalize(stmt);
                 return Err(e);
@@ -215,8 +215,7 @@ impl SqliteConn {
             let changes = ffi::sqlite3_changes(self.db) as usize;
             ffi::sqlite3_finalize(stmt);
             Ok(changes)
-        };
-        res
+        }
     }
 
     pub fn insert(&self, sql: &str, params: &[SqlParam]) -> Result<i64, String> {

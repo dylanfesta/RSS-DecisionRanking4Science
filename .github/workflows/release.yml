@@ -74,14 +74,14 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ inputs.tag_name || github.ref_name }}
-          releaseName: "SmartRSSReader ${{ inputs.tag_name || github.ref_name }}"
+          releaseName: "RSS-DecisionRanking4Science ${{ inputs.tag_name || github.ref_name }}"
           tauriScript: npm run tauri
           releaseBody: |
             > ⚠️ **Experimental Alpha Software — Untested & Provided As-Is**
             >
-            > SmartRSSReader is currently in an **early alpha** stage and largely **untested** across operating systems, hardware setups, and edge cases. Expect rough edges, breaking changes, and bugs. Provided under CC0-1.0 without warranty of any kind—use at your own risk!
+            > RSS-DecisionRanking4Science is currently in an **early alpha** stage and largely **untested** across operating systems, hardware setups, and edge cases. Expect rough edges, breaking changes, and bugs. Provided under CC0-1.0 without warranty of any kind—use at your own risk!
 
-            See the attached assets below to download installers/binaries for Linux, macOS (Apple Silicon & Intel), and Windows.
+            See the attached assets below to download installers/binaries for Linux, macOS (Apple Silicon & Intel), and Windows — or read the [Documentation](https://dylanfesta.github.io/RSS-DecisionRanking4Science/).
           releaseDraft: false
           prerelease: false
           args: ${{ matrix.args }}
@@ -107,22 +107,22 @@ jobs:
             [ -f "$f" ] && OLD_ASSETS+=("$f")
           done
 
-          for src in *.exe; do [ -f "$src" ] && mv "$src" SmartRSSReader_Windows_x64-setup.exe; done
-          for src in *.msi; do [ -f "$src" ] && mv "$src" SmartRSSReader_Windows_x64.msi; done
-          for src in *_aarch64.dmg; do [ -f "$src" ] && mv "$src" SmartRSSReader_macOS_AppleSilicon.dmg; done
-          for src in *_x64.dmg; do [ -f "$src" ] && mv "$src" SmartRSSReader_macOS_Intel.dmg; done
-          for src in *.AppImage; do [ -f "$src" ] && mv "$src" SmartRSSReader_Linux_amd64.AppImage; done
-          for src in *.deb; do [ -f "$src" ] && mv "$src" SmartRSSReader_Linux_amd64.deb; done
-          for src in *.rpm; do [ -f "$src" ] && mv "$src" SmartRSSReader_Linux_x86_64.rpm; done
+          for src in *.exe; do [ -f "$src" ] && mv "$src" RSS-DecisionRanking4Science_Windows_x64-setup.exe; done
+          for src in *.msi; do [ -f "$src" ] && mv "$src" RSS-DecisionRanking4Science_Windows_x64.msi; done
+          for src in *_aarch64.dmg; do [ -f "$src" ] && mv "$src" RSS-DecisionRanking4Science_macOS_AppleSilicon.dmg; done
+          for src in *_x64.dmg; do [ -f "$src" ] && mv "$src" RSS-DecisionRanking4Science_macOS_Intel.dmg; done
+          for src in *.AppImage; do [ -f "$src" ] && mv "$src" RSS-DecisionRanking4Science_Linux_amd64.AppImage; done
+          for src in *.deb; do [ -f "$src" ] && mv "$src" RSS-DecisionRanking4Science_Linux_amd64.deb; done
+          for src in *.rpm; do [ -f "$src" ] && mv "$src" RSS-DecisionRanking4Science_Linux_x86_64.rpm; done
 
           gh release upload "$TAG_NAME" --repo "$REPO" --clobber \
-            SmartRSSReader_Windows_x64-setup.exe \
-            SmartRSSReader_Windows_x64.msi \
-            SmartRSSReader_macOS_AppleSilicon.dmg \
-            SmartRSSReader_macOS_Intel.dmg \
-            SmartRSSReader_Linux_amd64.AppImage \
-            SmartRSSReader_Linux_amd64.deb \
-            SmartRSSReader_Linux_x86_64.rpm
+            RSS-DecisionRanking4Science_Windows_x64-setup.exe \
+            RSS-DecisionRanking4Science_Windows_x64.msi \
+            RSS-DecisionRanking4Science_macOS_AppleSilicon.dmg \
+            RSS-DecisionRanking4Science_macOS_Intel.dmg \
+            RSS-DecisionRanking4Science_Linux_amd64.AppImage \
+            RSS-DecisionRanking4Science_Linux_amd64.deb \
+            RSS-DecisionRanking4Science_Linux_x86_64.rpm
 
           for old in "${OLD_ASSETS[@]}"; do
             gh release delete-asset "$TAG_NAME" "$old" --repo "$REPO" --yes || true

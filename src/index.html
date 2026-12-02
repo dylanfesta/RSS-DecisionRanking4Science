@@ -4,11 +4,11 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="color-scheme" content="light dark" />
-  <title>SmartRSSReader — Scientific RSS and Jev Relevance Ranker</title>
+  <title>RSS-DecisionRanking4Science — Scientific RSS &amp; Decision-Model Relevance Ranker</title>
   <script>
     (function () {
       try {
-        const saved = localStorage.getItem("smart_rss_theme") || "dark";
+        const saved = localStorage.getItem("rss_dr4s_theme") || "dark";
         document.documentElement.setAttribute("data-theme", saved);
         const meta = document.querySelector('meta[name="color-scheme"]');
         if (meta) meta.content = saved === "light" ? "light" : "dark";
@@ -24,8 +24,8 @@
     <div class="brand">
       <div class="brand-icon" aria-hidden="true">⚛</div>
       <div>
-        <h1>SmartRSSReader</h1>
-        <p class="subtitle">Scientific Journal Feeds Ranked by OpenRouter TypeSafe Jev</p>
+        <h1>RSS-DecisionRanking4Science</h1>
+        <p class="subtitle">Scientific Journal Feeds Ranked by Decision Models &amp; Fast Local Text Queries</p>
       </div>
     </div>
 
@@ -82,7 +82,7 @@
           <span class="expand-chevron" aria-hidden="true">▶</span>
           <span class="info-badge">AI Skills &amp; About</span>
           <strong>Interact via AI Agents directly from your Data Folder — No system-wide skills needed</strong>
-          <code id="info-summary-folder-path">~/SmartRSSReader</code>
+          <code id="info-summary-folder-path">~/RSS-DecisionRanking4Science</code>
         </div>
         <div class="summary-right">
           <span class="status-pill-ok" id="info-skills-status-pill">✓ Skills Provisioned</span>
@@ -98,7 +98,7 @@
               <span class="badge">SQLite WAL + Skills</span>
             </div>
             <p class="section-desc">
-              This single folder stores your database (<code>smart_rss.db</code>), encrypted key (<code>secrets.enc</code>), local CLI (<code>./smart-rss</code>), and ready-to-use AI skills (<code>.agents/skills/</code> &amp; <code>AGENTS.md</code>).
+              This single folder stores your database (<code>rss_ranking.db</code>), encrypted key (<code>secrets.enc</code>), local CLI (<code>./rss-dr4s</code>), and ready-to-use AI skills (<code>.agents/skills/</code> &amp; <code>AGENTS.md</code>).
             </p>
 
             <div class="folder-path-box">
@@ -109,7 +109,7 @@
               <button type="button" class="btn btn-xs btn-primary" id="btn-copy-folder-path">📋 Copy Path</button>
               <button type="button" class="btn btn-xs btn-secondary" id="btn-open-data-folder">📂 Open Folder</button>
               <button type="button" class="btn btn-xs btn-outline" id="btn-toggle-change-folder">📁 Change Folder...</button>
-              <button type="button" class="btn btn-xs btn-ghost" id="btn-resync-skills" title="Re-create AGENTS.md, .agents/skills/*, and ./smart-rss in this folder">
+              <button type="button" class="btn btn-xs btn-ghost" id="btn-resync-skills" title="Re-create AGENTS.md, .agents/skills/*, and ./rss-dr4s in this folder">
                 ↻ Re-sync Skills
               </button>
             </div>
@@ -117,18 +117,19 @@
             <form id="change-folder-form" class="change-folder-box hidden">
               <label for="new-data-folder-input" class="muted-label">Enter new folder path for Data &amp; AI Skills:</label>
               <div class="input-with-btn">
-                <input type="text" id="new-data-folder-input" class="input input-sm" placeholder="/home/user/SmartRSSReader" required />
+                <input type="text" id="new-data-folder-input" class="input input-sm" placeholder="/home/user/RSS-DecisionRanking4Science" required />
                 <button type="submit" class="btn btn-xs btn-primary">Apply</button>
                 <button type="button" class="btn btn-xs btn-ghost" id="btn-cancel-change-folder">Cancel</button>
               </div>
             </form>
 
             <ul class="provisioned-files-list" id="provisioned-files-list">
-              <li><code>smart_rss.db</code> &amp; <code>secrets.enc</code> — Local SQLite WAL &amp; AES-256-GCM key</li>
+              <li><code>rss_ranking.db</code> &amp; <code>secrets.enc</code> — Local SQLite WAL &amp; AES-256-GCM key</li>
               <li><code>.agents/skills/manage-rss-feeds/SKILL.md</code> — Feed discovery, tags &amp; management skill</li>
-              <li><code>.agents/skills/manage-jev-queries/SKILL.md</code> — Jev query &amp; weight tuning skill</li>
+              <li><code>.agents/skills/manage-text-queries/SKILL.md</code> — Author List &amp; Title/Abstract text query skill</li>
+              <li><code>.agents/skills/manage-decision-queries/SKILL.md</code> — Decision query, weight &amp; multi-ranking skill</li>
               <li><code>.agents/skills/import-export-config/SKILL.md</code> — TOML export &amp; import with conflict handling</li>
-              <li><code>./smart-rss</code> &amp; <code>AGENTS.md</code> — Local Agent CLI &amp; documentation</li>
+              <li><code>./rss-dr4s</code> &amp; <code>AGENTS.md</code> — Local Agent CLI &amp; documentation</li>
             </ul>
           </div>
 
@@ -159,13 +160,27 @@
 
               <div class="copy-prompt-item">
                 <div class="copy-prompt-text">
-                  <span class="muted-label">Create &amp; weight Jev queries:</span>
-                  <code>"Create a Jev rubric query for Single-Cell &amp; Spatial Omics with weight +2.5, and penalize fMRI/EEG papers with weight -1.5."</code>
+                  <span class="muted-label">Add fast Author &amp; Title/Abstract text queries:</span>
+                  <code>"Add an author query for J Doe OR Sofia Muller (+2.0), and a title/abstract query for neur* AND plasticity (-fmri) (+1.5)."</code>
                 </div>
                 <button
                   type="button"
                   class="btn btn-xs btn-secondary btn-copy-snippet"
-                  data-copy="Create a Jev rubric query for Single-Cell & Spatial Omics with weight +2.5, and penalize fMRI/EEG papers with weight -1.5."
+                  data-copy="Add an author query for J Doe OR Sofia Muller (+2.0), and a title/abstract query for neur* AND plasticity (-fmri) (+1.5)."
+                >
+                  Copy
+                </button>
+              </div>
+
+              <div class="copy-prompt-item">
+                <div class="copy-prompt-text">
+                  <span class="muted-label">Create &amp; weight Decision queries:</span>
+                  <code>"Create a decision rubric query for Single-Cell &amp; Spatial Omics with weight +2.5, and penalize fMRI/EEG papers with weight -1.5."</code>
+                </div>
+                <button
+                  type="button"
+                  class="btn btn-xs btn-secondary btn-copy-snippet"
+                  data-copy="Create a decision rubric query for Single-Cell & Spatial Omics with weight +2.5, and penalize fMRI/EEG papers with weight -1.5."
                 >
                   Copy
                 </button>
@@ -188,12 +203,12 @@
               <div class="copy-prompt-item">
                 <div class="copy-prompt-text">
                   <span class="muted-label">Or run the local CLI directly in that folder:</span>
-                  <code>./smart-rss config export --file ./feeds_and_rules.toml</code>
+                  <code>./rss-dr4s config export --file ./feeds_and_rules.toml</code>
                 </div>
                 <button
                   type="button"
                   class="btn btn-xs btn-secondary btn-copy-snippet"
-                  data-copy="./smart-rss config export --file ./feeds_and_rules.toml"
+                  data-copy="./rss-dr4s config export --file ./feeds_and_rules.toml"
                 >
                   Copy
                 </button>
@@ -201,15 +216,15 @@
             </div>
           </div>
 
-          <!-- Column 3: About SmartRSSReader & Jev Ranking -->
+          <!-- Column 3: About RSS-DecisionRanking4Science & Decision-Model Ranking -->
           <div class="info-panel-card">
             <div class="info-card-title-row">
-              <strong>⚛ 3. About SmartRSSReader</strong>
-              <span class="badge badge-muted" id="app-version-badge">v0.1.0-alpha.7 Tauri</span>
+              <strong>⚛ 3. About RSS-DecisionRanking4Science</strong>
+              <span class="badge badge-muted" id="app-version-badge">v0.2.0-alpha.1 Tauri</span>
             </div>
             <ul class="about-feature-list">
               <li>
-                <strong>TypeSafe Jev Ranking:</strong> Evaluates binary <code>noul</code> (Yes/No probability) and multi-level <code>score</code> rubrics via OpenRouter's Decisions API (<code>typesafe/jev-1.14</code>), normalizing outcomes to <code>[0.0, 1.0]</code>.
+                <strong>Decision-Model Ranking:</strong> Evaluates binary <code>noul</code> (Yes/No probability) and multi-level <code>score</code> rubrics via structured Decisions APIs (e.g., <code>typesafe/jev-1.14</code>, <code>cloudflare/clef</code>, <code>pplx-decider</code>), normalizing outcomes to <code>[0.0, 1.0]</code>.
               </li>
               <li>
                 <strong>Instant Re-Weighting &amp; Penalties:</strong> Positive weights boost relevant papers; negative weights (e.g. <code>-1.0</code>) penalize unwanted topics. Changing any weight re-ranks all papers offline immediately.
@@ -231,9 +246,28 @@
   </section>
 
   <nav class="main-nav" aria-label="Primary Navigation">
-    <button type="button" class="nav-tab active" data-tab="tab-ranked">
-      Ranked Feed <span class="badge" id="nav-badge-active">0</span>
-    </button>
+    <div class="nav-rankings-group">
+      <div class="nav-rankings-list" id="ranking-tabs-list">
+        <button
+          type="button"
+          class="nav-tab ranking-tab active"
+          aria-current="page"
+          data-tab="tab-ranked"
+          data-ranking-id="default"
+        >
+          Default Ranking <span class="badge" id="nav-badge-active">0</span>
+        </button>
+      </div>
+      <button
+        type="button"
+        class="btn-nav-add-ranking"
+        id="btn-toggle-new-ranking"
+        aria-expanded="false"
+        aria-controls="new-ranking-form"
+        aria-label="Create a new ranking tab"
+        title="Create a new ranking tab from any subset of queries (recalculates instantly without re-running queries)"
+      >+</button>
+    </div>
     <button type="button" class="nav-tab" data-tab="tab-archive">
       Archive <span class="badge badge-muted" id="nav-badge-archived">0</span>
     </button>
@@ -241,7 +275,7 @@
       RSS Feeds <span class="badge badge-muted" id="nav-badge-feeds">0</span>
     </button>
     <button type="button" class="nav-tab" data-tab="tab-queries">
-      Jev Queries &amp; Tester <span class="badge badge-muted" id="nav-badge-queries">0</span>
+      Queries &amp; Tester <span class="badge badge-muted" id="nav-badge-queries">0</span>
     </button>
     <button type="button" class="nav-tab" data-tab="tab-settings">
       Settings
@@ -251,15 +285,48 @@
   <div id="toast-container" class="toast-container" aria-live="polite"></div>
 
   <main class="app-main">
-    <!-- TAB 1: RANKED ACTIVE ENTRIES -->
+    <!-- TAB 1: DEFAULT & CUSTOM RANKING TABS -->
     <section id="tab-ranked" class="tab-panel active">
+      <form id="new-ranking-form" class="card ranking-config-card hidden" aria-labelledby="new-ranking-form-title">
+        <div class="split-header-sm">
+          <h3 id="new-ranking-form-title" style="margin: 0;">Create Custom Ranking Tab</h3>
+          <span class="muted-label">Scores &amp; order recalculate on the fly — zero new AI calls</span>
+        </div>
+        <div class="ranking-name-row">
+          <div class="field" style="flex: 1; margin-bottom: 0;">
+            <label for="new-ranking-name">Ranking Tab Name</label>
+            <input
+              type="text"
+              id="new-ranking-name"
+              class="input input-sm"
+              placeholder="e.g. Neuroscience &amp; Primate, or Spiking &amp; Plasticity"
+              required
+            />
+          </div>
+          <div class="ranking-quick-btns">
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-new-ranking-select-all">Select all</button>
+            <button type="button" class="btn btn-xs btn-ghost" id="btn-new-ranking-select-none">Clear</button>
+          </div>
+        </div>
+        <div class="field" style="margin-top: 0.7rem; margin-bottom: 0.7rem;">
+          <label>Choose Subset of Queries Included in This Ranking</label>
+          <div id="new-ranking-queries-grid" class="ranking-queries-grid"></div>
+        </div>
+        <div class="form-actions">
+          <button type="submit" class="btn btn-sm btn-primary">Create Ranking Tab</button>
+          <button type="button" class="btn btn-sm btn-ghost" id="btn-cancel-new-ranking">Cancel</button>
+        </div>
+      </form>
+
+      <div id="active-ranking-panel" class="card ranking-config-card"></div>
+
       <div class="toolbar-card">
         <div class="toolbar-row">
           <div class="toolbar-actions">
             <button type="button" class="btn btn-primary" id="btn-refresh-feeds">
               ↻ Update Feeds (New Entries Only)
             </button>
-            <button type="button" class="btn btn-secondary" id="btn-score-unscored" title="Evaluate active entries that are missing scores for any enabled Jev query">
+            <button type="button" class="btn btn-secondary" id="btn-score-unscored" title="Evaluate active entries that are missing scores for any enabled Decision query">
               ⚡ Score Unscored Active
             </button>
           </div>
@@ -301,7 +368,7 @@
                   />
                 </div>
                 <fieldset class="journal-multiselect-fieldset">
-                  <legend class="visually-hidden">Select journals to display in Ranked Feed</legend>
+                  <legend class="visually-hidden">Select journals to display in active ranking</legend>
                   <div class="journal-multiselect-list" id="active-feed-options-list"></div>
                 </fieldset>
               </div>
@@ -427,27 +494,139 @@
       <div id="feeds-expandable-list" class="expandable-list"></div>
     </section>
 
-    <!-- TAB 4: EXPANDABLE JEV QUERIES + WEIGHTS + INTERACTIVE SINGLE-QUERY TESTER -->
+    <!-- TAB 4: EXPANDABLE JEV & TEXT QUERIES + WEIGHTS + INTERACTIVE SINGLE-QUERY TESTER -->
     <section id="tab-queries" class="tab-panel">
       <div class="queries-layout">
-        <!-- Left Column: Expandable Jev Queries List & Weight Parameters -->
+        <!-- Left Column: Expandable Queries List & Weight Parameters -->
         <div class="queries-column">
           <div class="split-header">
             <div>
-              <h2 class="section-title">Jev Queries &amp; Weights</h2>
+              <h2 class="section-title">Queries &amp; Weights</h2>
               <p class="section-desc">
-                Each query is either <strong>Yes/No (<code>noul</code>)</strong> or <strong>Score (<code>score</code> rubric)</strong>.
-                Outputs are normalized to <code>[0.0, 1.0]</code> and multiplied by the query's <strong>Weight</strong>.
+                Create fast local <strong>Text Queries</strong> (<strong>Author List</strong> or <strong>Title/Abstract</strong> — instant, free, accent-invariant) and AI-powered <strong>Decision Queries</strong> (<code>noul</code> Yes/No &amp; <code>score</code> rubrics), each with positive or negative <strong>Weight</strong>.
               </p>
             </div>
             <div class="header-action-group">
-              <button type="button" class="btn btn-primary" id="btn-toggle-new-query">+ Add Jev Query</button>
+              <div class="btn-with-help-group">
+                <button type="button" class="btn btn-secondary" id="btn-toggle-new-text-query">+ Add Text Query</button>
+                <button
+                  type="button"
+                  class="btn-help-circle open-text-query-help"
+                  title="Text query syntax and examples"
+                  aria-label="Show text query syntax and examples"
+                >?</button>
+              </div>
+              <div class="btn-with-help-group">
+                <button type="button" class="btn btn-primary" id="btn-toggle-new-query">+ Add Decision Query</button>
+                <button
+                  type="button"
+                  class="btn-help-circle open-jev-query-help"
+                  title="Decision query suggestions and best practices"
+                  aria-label="Show Decision query suggestions and best practices"
+                >?</button>
+              </div>
             </div>
           </div>
 
+          <!-- Form A: Create Fast Local Text-Based Query (Author OR Title/Abstract) -->
+          <form id="new-text-query-form" class="card form-card hidden" aria-labelledby="new-text-query-form-title">
+            <div class="form-title-with-help">
+              <div class="form-title-left">
+                <h3 id="new-text-query-form-title" style="margin: 0;">Create Text-Based Query</h3>
+                <span class="badge badge-muted">Instant · Free · Accent-Invariant</span>
+              </div>
+              <button
+                type="button"
+                class="btn-help-circle open-text-query-help"
+                title="Text query syntax and examples"
+                aria-label="Show text query syntax and examples"
+              >?</button>
+            </div>
+
+            <fieldset class="provider-radio-fieldset" style="margin-top: 0.65rem; margin-bottom: 0.85rem;">
+              <legend class="provider-radio-legend">Query Target (Either / Or)</legend>
+              <div class="provider-radio-group compact">
+                <div class="provider-radio-option">
+                  <input type="radio" id="new-text-target-ta" name="new_text_query_target" value="text_title_abstract" checked />
+                  <label for="new-text-target-ta">
+                    <strong>Title / Abstract Only</strong>
+                    <span class="muted-label">Wildcards <code>neur*</code>, <code>"phrases"</code>, <code>AND</code> / <code>OR</code> / <code>NOT</code></span>
+                  </label>
+                </div>
+                <div class="provider-radio-option">
+                  <input type="radio" id="new-text-target-author" name="new_text_query_target" value="text_author" />
+                  <label for="new-text-target-author">
+                    <strong>Author List Only</strong>
+                    <span class="muted-label"><code>J Doe</code>, <code>Jane Doe</code>, <code>Doe</code>, <code>Müller</code> = <code>Muller</code></span>
+                  </label>
+                </div>
+              </div>
+            </fieldset>
+
+            <div class="form-grid-2">
+              <div class="field">
+                <label for="new-text-query-name">Query Name</label>
+                <input type="text" id="new-text-query-name" class="input" placeholder="e.g. Spiking Plasticity Keywords" required />
+              </div>
+              <div class="field">
+                <label for="new-text-query-weight">Weight (w)</label>
+                <input type="number" id="new-text-query-weight" class="input" value="1.0" step="0.1" required />
+              </div>
+            </div>
+
+            <div class="field">
+              <div class="label-with-help">
+                <label for="new-text-query-expr" id="new-text-query-expr-label">Title / Abstract Search Expression</label>
+                <button
+                  type="button"
+                  class="btn-help-circle open-text-query-help"
+                  title="Open syntax documentation and examples"
+                  aria-label="Open text query syntax documentation and examples"
+                >?</button>
+              </div>
+              <input
+                type="text"
+                id="new-text-query-expr"
+                class="input font-mono-input"
+                placeholder='e.g. neur* AND (spik* OR "synaptic plasticity") AND NOT (fmri OR eeg)'
+                autocorrect="off"
+                autocapitalize="none"
+                spellcheck="false"
+                required
+              />
+              <small class="field-help" id="new-text-query-hint">
+                Case- and accent-invariant (<code>Muller</code> = <code>Müller</code>). Supports word wildcards (<code>neur*</code>), exact <code>"phrases"</code>, <code>AND</code>, <code>OR</code>, <code>NOT</code>, and <code>(...)</code>.
+              </small>
+            </div>
+
+            <div id="new-text-query-error" class="auth-error-banner hidden" role="alert">
+              <span class="auth-error-icon" aria-hidden="true">⚠</span>
+              <div class="auth-error-body">
+                <strong id="new-text-query-error-text"></strong>
+              </div>
+            </div>
+
+            <div class="form-actions">
+              <button type="submit" class="btn btn-primary">Save &amp; Score All Papers</button>
+              <button type="button" class="btn btn-ghost" id="btn-cancel-new-text-query">Cancel</button>
+            </div>
+          </form>
+
+          <!-- Form B: Create Jev AI Decision Query -->
           <form id="new-query-form" class="card form-card hidden">
-            <h3>Create Jev Query</h3>
-            <div class="form-grid-3">
+            <div class="form-title-with-help">
+              <div class="form-title-left">
+                <h3 style="margin: 0;">Create Decision Query</h3>
+                <span class="badge">AI Decision Model</span>
+              </div>
+              <button
+                type="button"
+                class="btn-help-circle open-jev-query-help"
+                title="Decision query suggestions and best practices"
+                aria-label="Show Decision query suggestions and best practices"
+              >?</button>
+            </div>
+            <div class="form-grid-3" style="margin-top: 0.65rem;">
               <div class="field">
                 <label for="new-query-name">Query Name</label>
                 <input type="text" id="new-query-name" class="input" placeholder="e.g. Single-Cell RNA-seq" required />
@@ -466,7 +645,15 @@
             </div>
 
             <div class="field">
-              <label for="new-query-instructions">Instructions / Question for Jev</label>
+              <div class="label-with-help">
+                <label for="new-query-instructions">Instructions / Question for Decision Model</label>
+                <button
+                  type="button"
+                  class="btn-help-circle open-jev-query-help"
+                  title="Suggestions and best practices for Decision Model prompts"
+                  aria-label="Suggestions and best practices for Decision Model prompts"
+                >?</button>
+              </div>
               <textarea id="new-query-instructions" class="textarea" rows="2" placeholder="Does this paper develop or apply single-cell transcriptomics or spatial omics methods?" required></textarea>
             </div>
 
@@ -495,7 +682,7 @@
             </div>
 
             <div class="form-actions">
-              <button type="submit" class="btn btn-primary">Save Jev Query</button>
+              <button type="submit" class="btn btn-primary">Save Decision Query</button>
               <button type="button" class="btn btn-ghost" id="btn-cancel-new-query">Cancel</button>
             </div>
           </form>
@@ -503,13 +690,13 @@
           <div id="queries-expandable-list" class="expandable-list"></div>
         </div>
 
-        <!-- Right Column: Interactive Single-Query Jev Tester -->
+        <!-- Right Column: Interactive Single-Query Tester -->
         <aside class="tester-column">
           <div class="card tester-card">
             <div class="tester-header">
-              <h2>🔬 Individual Jev Query Tester</h2>
+              <h2>🔬 Individual Query Tester</h2>
               <p class="section-desc">
-                Pick an RSS feed, pick one of its entries, choose a Jev query, and see the live Jev decision result with one click.
+                Pick an RSS feed and entry (or enter custom text below), choose any Text or Decision query, and inspect the result immediately.
               </p>
             </div>
 
@@ -534,18 +721,22 @@
                 <input type="text" id="tester-entry-title" class="input" placeholder="Select an entry above or paste a title..." />
               </div>
               <div class="field">
+                <label for="tester-entry-authors">Selected Entry Authors</label>
+                <input type="text" id="tester-entry-authors" class="input" placeholder="e.g. Jane Doe, Sofia Müller, Mario Rossi" />
+              </div>
+              <div class="field">
                 <label for="tester-entry-summary">Selected Entry Abstract / Summary</label>
                 <textarea id="tester-entry-summary" class="textarea" rows="4" placeholder="Select an entry above or paste an abstract to test..."></textarea>
               </div>
             </div>
 
             <div class="field">
-              <label for="tester-query-select">3. Pick a Jev Query to Test</label>
+              <label for="tester-query-select">3. Pick a Query to Test</label>
               <select id="tester-query-select" class="select"></select>
             </div>
 
             <button type="button" class="btn btn-primary btn-block" id="btn-run-jev-test">
-              ▶ Run Individual Jev Query
+              ▶ Run Individual Query
             </button>
 
             <div id="tester-result-box" class="tester-result-box hidden"></div>
@@ -561,7 +752,7 @@
           <h2 id="settings-provider-heading">Decision Provider, API URL &amp; Model Settings</h2>
           <form id="settings-form" aria-labelledby="settings-provider-heading">
             <div class="field">
-              <label for="setting-ai-provider">Decision Provider Preset (Jev, Clef, Decider &amp; Luna)</label>
+              <label for="setting-ai-provider">Decision Provider Preset</label>
               <select id="setting-ai-provider" name="ai_provider" class="select" aria-describedby="setting-provider-desc"></select>
               <small class="field-help" id="setting-provider-desc">
                 All listed providers natively execute structured System One / Decision models (zero chat-prose workarounds).
@@ -589,7 +780,7 @@
             </div>
 
             <div class="field">
-              <label for="setting-jev-model">Decision / Jev Model Name</label>
+              <label for="setting-jev-model">Decision Model Name</label>
               <div class="input-with-btn">
                 <input
                   type="text"
@@ -611,7 +802,7 @@
               </div>
               <datalist id="provider-model-datalist"></datalist>
               <small class="field-help" id="setting-model-help">
-                Type any Jev or equivalent decision model ID (e.g. <code>typesafe/jev-1.14</code>, <code>cloudflare/clef</code>, <code>pplx-decider-latest</code>, <code>gpt-6-luna</code>).
+                Type any compatible decision model ID (e.g. <code>typesafe/jev-1.14</code>, <code>cloudflare/clef</code>, <code>pplx-decider-latest</code>, <code>gpt-6-luna</code>).
               </small>
             </div>
 
@@ -621,7 +812,7 @@
                 <div class="provider-radio-option">
                   <input type="radio" id="setting-wf-systemone" name="provider_wire_format" value="systemone" checked />
                   <label for="setting-wf-systemone">
-                    <strong>System One / Jev</strong>
+                    <strong>System One</strong>
                     <span class="muted-label"><code>state</code> + <code>noul</code> / <code>score</code></span>
                   </label>
                 </div>
@@ -653,7 +844,7 @@
                   id="setting-custom-provider-name"
                   name="custom_provider_name"
                   class="input"
-                  placeholder="e.g. My Lab Jev Gateway"
+                  placeholder="e.g. My Lab Decision Gateway"
                 />
               </div>
               <div class="field">
@@ -690,12 +881,12 @@
 
         <div class="settings-side-stack">
           <div class="card form-card max-w-md">
-            <h2>Import &amp; Export Feeds &amp; Rules (TOML)</h2>
+            <h2>Import &amp; Export Feeds, Rules &amp; Rankings (TOML)</h2>
             <p class="section-desc" style="margin-bottom: 0.85rem;">
-              Export your complete RSS feed list (including <strong>name</strong>, <strong>URL</strong>, <strong>category</strong>, and <strong>tags</strong>) together with all Jev filter rules to an easy-to-read <code>.toml</code> file. API keys are never exported.
+              Export your complete RSS feed list (including <strong>name</strong>, <strong>URL</strong>, <strong>category</strong>, and <strong>tags</strong>) together with all Decision &amp; Text filter rules and custom ranking tabs to an easy-to-read <code>.toml</code> file. API keys are never exported.
             </p>
             <p class="section-desc" style="margin-bottom: 0.9rem;">
-              When importing, if any feed URL or filter rule name already exists, SmartRSSReader asks whether to override (<strong>Yes</strong> / <strong>No</strong> / <strong>Override All</strong> / <strong>Cancel</strong>).
+              When importing, if any feed URL, filter rule name, or ranking tab name already exists, RSS-DecisionRanking4Science asks whether to override (<strong>Yes</strong> / <strong>No</strong> / <strong>Override All</strong> / <strong>Cancel</strong>).
             </p>
             <div class="form-actions">
               <button type="button" class="btn btn-primary btn-export-toml">📤 Export to TOML...</button>
@@ -706,17 +897,17 @@
           <div class="card form-card max-w-md">
             <div class="split-header-sm" style="margin-bottom: 0.45rem;">
               <h2 style="margin: 0;">Data &amp; AI Skills Folder</h2>
-              <span class="badge badge-muted" id="settings-version-badge">v0.1.0-alpha.7</span>
+              <span class="badge badge-muted" id="settings-version-badge">v0.2.0-alpha.1</span>
             </div>
             <p class="section-desc" style="margin-bottom: 0.85rem;">
-              Configure the folder where SmartRSSReader stores <code>smart_rss.db</code>, <code>secrets.enc</code>, and provisions the local AI skills (<code>.agents/skills/</code>, <code>AGENTS.md</code>, and <code>./smart-rss</code>).
+              Configure the folder where RSS-DecisionRanking4Science stores <code>rss_ranking.db</code>, <code>secrets.enc</code>, and provisions the local AI skills (<code>.agents/skills/</code>, <code>AGENTS.md</code>, and <code>./rss-dr4s</code>).
             </p>
             <form id="settings-folder-form">
               <div class="field">
                 <label for="setting-data-dir">Active Data &amp; AI Skills Folder Path</label>
                 <input type="text" id="setting-data-dir" name="data_dir" class="input" autocorrect="off" autocapitalize="none" spellcheck="false" required />
                 <small class="field-help">
-                  Open your AI coding agent inside this folder to manage feeds, tags, Jev queries, TOML import/export, and provider settings without global skills.
+                  Open your AI coding agent inside this folder to manage feeds, tags, decision queries, TOML import/export, and provider settings without global skills.
                 </small>
               </div>
               <div class="form-actions">
@@ -814,7 +1005,7 @@
           />
         </div>
         <div class="field">
-          <label for="setup-jev-model">Decision / Jev Model Name</label>
+          <label for="setup-jev-model">Decision Model Name</label>
           <input
             type="text"
             id="setup-jev-model"
@@ -832,7 +1023,7 @@
         <div id="setup-custom-provider-box" class="criteria-subbox hidden">
           <div class="field">
             <label for="setup-custom-name">Custom Provider Display Name (Optional)</label>
-            <input type="text" id="setup-custom-name" name="custom_provider_name" class="input" placeholder="e.g. My Lab Jev Gateway" />
+            <input type="text" id="setup-custom-name" name="custom_provider_name" class="input" placeholder="e.g. My Lab Decision Gateway" />
           </div>
           <div class="field">
             <label for="setup-custom-portal-url">Provider Portal / Keys Link (Optional)</label>
@@ -898,7 +1089,7 @@
         <button type="button" class="btn-close" id="btn-close-export-dialog" aria-label="Close">✕</button>
       </div>
       <p class="modal-desc" id="export-toml-summary">
-        Ready to export RSS feeds (name, URL, category, tags) and Jev filter rules.
+        Ready to export RSS feeds (name, URL, category, tags) and filter rules.
       </p>
 
       <form id="export-toml-path-form">
@@ -910,7 +1101,7 @@
               id="export-toml-path-input"
               name="export_path"
               class="input"
-              placeholder="~/SmartRSSReader/smart_rss_config.toml"
+              placeholder="~/RSS-DecisionRanking4Science/rss_ranking_config.toml"
               autocorrect="off"
               autocapitalize="none"
               spellcheck="false"
@@ -1013,7 +1204,7 @@
         </li>
         <li id="step-row-jev" data-state="pending">
           <span class="step-indicator" aria-hidden="true">○</span>
-          <span class="step-name">3. Rank Relevance with Jev</span>
+          <span class="step-name">3. Rank Relevance with Decision Model</span>
           <span class="step-stat" id="step-stat-jev">Waiting</span>
         </li>
       </ul>
@@ -1033,6 +1224,167 @@
         >
           Cancel
         </button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- TEXT QUERY SYNTAX & EXAMPLES HELP DIALOG -->
+  <dialog id="text-query-help-dialog" class="modal-dialog modal-dialog-lg" closedby="any" aria-labelledby="text-query-help-title">
+    <div class="modal-content help-modal-content">
+      <div class="modal-header">
+        <h2 id="text-query-help-title">Text-Based Query Syntax &amp; Examples</h2>
+        <button type="button" class="btn-close" id="btn-close-text-query-help" aria-label="Close">✕</button>
+      </div>
+      <p class="modal-desc">
+        Text queries run locally in microseconds with <strong>zero AI/API calls</strong>. Each query targets <strong>either</strong> the <strong>Author List</strong> <strong>or</strong> the <strong>Title &amp; Abstract</strong>, is <strong>case- and accent-invariant</strong> (<code>Muller</code> = <code>Müller</code>, <code>Kovacs</code> = <code>Kovács</code>, <code>Weiss</code> = <code>Weiß</code>), and contributes <code>1.0 × weight</code> on a match (or <code>0.0</code> when unmatched).
+      </p>
+
+      <div class="help-section-card">
+        <h3>1. Author List Queries (<code>Author List Only</code>)</h3>
+        <p class="section-desc" style="margin-bottom: 0.55rem;">
+          Matches individual authors on the paper across journal formats (<em>First Last</em>, <em>F. Last</em>, <em>Last, First</em>, <em>Last, F.</em>, <em>Last FM</em>, middle initials, and hyphenated surnames) without mixing initials from one author with surnames of another.
+        </p>
+        <table class="help-syntax-table">
+          <thead>
+            <tr>
+              <th scope="col">Example Query</th>
+              <th scope="col">What It Matches</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>Doe</code></td>
+              <td>Any author with surname/name <em>Doe</em> (<em>Jane Doe</em>, <em>J. Doe</em>, <em>Doe, J.</em>).</td>
+            </tr>
+            <tr>
+              <td><code>J Doe</code> or <code>J. Doe</code></td>
+              <td>Initial <em>J</em> + surname <em>Doe</em> (<em>Jane Doe</em>, <em>J. Doe</em>, <em>Jane M. Doe</em> — rejects <em>C. Doe</em>).</td>
+            </tr>
+            <tr>
+              <td><code>Jane Doe</code></td>
+              <td>Full given name <em>Jane</em> + surname <em>Doe</em> (matches <em>Jane M. Doe</em>; rejects <em>Julia Doe</em>).</td>
+            </tr>
+            <tr>
+              <td><code>Sofia Muller</code></td>
+              <td>Accent-invariant match for <em>Sofia Müller</em> (both NFC and NFD accents).</td>
+            </tr>
+            <tr>
+              <td><code>J Doe OR Sofia Muller OR Mario Rossi</code></td>
+              <td>Papers authored by <strong>any</strong> of the listed researchers (<code>;</code> also works as <code>OR</code>).</td>
+            </tr>
+            <tr>
+              <td><code>J Doe AND Sofia Muller</code></td>
+              <td>Co-authored papers where <strong>both</strong> researchers are on the author list.</td>
+            </tr>
+            <tr>
+              <td><code>Doe AND NOT C Doe</code></td>
+              <td>Matches <em>Doe</em> while excluding <em>C. Doe</em>. Wrap names like <code>"Or Levy"</code> in quotes if needed.</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="help-section-card">
+        <h3>2. Title &amp; Abstract Queries (<code>Title / Abstract Only</code>)</h3>
+        <p class="section-desc" style="margin-bottom: 0.55rem;">
+          Searches word tokens in the paper's Title and Abstract using wildcards, phrases, and Boolean logic.
+        </p>
+        <table class="help-syntax-table">
+          <thead>
+            <tr>
+              <th scope="col">Syntax / Example</th>
+              <th scope="col">Behavior</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr>
+              <td><code>neur*</code> / <code>*plasticity</code></td>
+              <td>Word-boundary wildcard: <code>neur*</code> matches <em>neuron</em>, <em>neurons</em>, <em>neural</em>, <em>neuroscience</em> (never <em>aneurysm</em>).</td>
+            </tr>
+            <tr>
+              <td><code>"synaptic plasticity"</code></td>
+              <td>Exact consecutive phrase; wildcards work inside phrases too (e.g. <code>"spiking neur*"</code>).</td>
+            </tr>
+            <tr>
+              <td><code>spike-timing</code></td>
+              <td>Hyphen-invariant: matches both <em>spike-timing-dependent</em> and <em>spike timing</em>.</td>
+            </tr>
+            <tr>
+              <td><code>spiking plasticity</code></td>
+              <td>Space-separated terms default to <code>AND</code> (both must appear in Title or Abstract).</td>
+            </tr>
+            <tr>
+              <td><code>(primate* OR macaque*) AND cortex</code></td>
+              <td>Parentheses group <code>OR</code> / <code>AND</code> logic cleanly.</td>
+            </tr>
+            <tr>
+              <td><code>neur* AND NOT (fmri OR eeg)</code></td>
+              <td>Excludes unwanted terms (<code>-fmri</code> shorthand also works).</td>
+            </tr>
+            <tr>
+              <td><code>"author correction" OR erratum</code></td>
+              <td><strong>Best practice:</strong> Pair with a negative weight (e.g. <code>w = -3.0</code>) to penalize errata for free!</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" id="btn-ok-text-query-help">Got It</button>
+      </div>
+    </div>
+  </dialog>
+
+  <!-- JEV AI QUERY SUGGESTIONS & BEST PRACTICES HELP DIALOG -->
+  <dialog id="jev-query-help-dialog" class="modal-dialog modal-dialog-lg" closedby="any" aria-labelledby="jev-query-help-title">
+    <div class="modal-content help-modal-content">
+      <div class="modal-header">
+        <h2 id="jev-query-help-title">Decision Queries — Suggestions &amp; Best Practices</h2>
+        <button type="button" class="btn-close" id="btn-close-jev-query-help" aria-label="Close">✕</button>
+      </div>
+      <p class="modal-desc">
+        <strong>Decision Queries</strong> use calibrated System One / Decision models (such as <code>typesafe/jev-1.14</code>, <code>cloudflare/clef</code>, or <code>pplx-decider</code>) to evaluate semantic research criteria on each paper's title, journal, authors, and abstract, normalizing probabilities onto <code>[0.0, 1.0]</code>.
+      </p>
+
+      <div class="help-section-card">
+        <h3>1. Choosing Yes/No (<code>noul</code>) vs. Ordered Rubric (<code>score</code>)</h3>
+        <ul class="help-bullet-list">
+          <li>
+            <strong>Yes / No Probability (<code>noul</code>):</strong> Best for crisp binary questions about topic, model organism, or experimental modality.<br />
+            <em>Example:</em> <code>"Does this paper report invasive electrophysiological or optical recordings in non-human primates?"</code><br />
+            <strong>Tip:</strong> Fill in both <strong>When True (Yes)</strong> and <strong>When False (No)</strong> to disambiguate edge cases (e.g. whether purely theoretical models of primate cortex count as Yes or No).
+          </li>
+          <li>
+            <strong>Ordered Rubric Scale (<code>score</code>):</strong> Best when relevance is a 3–4 step gradient of methodological depth or centrality.<br />
+            <em>Example Levels:</em><br />
+            <code>[0]</code> <em>No computational or mathematical modeling; purely descriptive study.</em><br />
+            <code>[1]</code> <em>Applies standard statistical tests or off-the-shelf bioinformatics pipelines.</em><br />
+            <code>[2]</code> <em>Develops or analyzes mechanistic spiking/recurrent network models or synaptic plasticity rules.</em><br />
+            <strong>Tip:</strong> Make levels concrete, non-overlapping, and strictly ordered from lowest (<code>0%</code>) to highest (<code>100%</code>). Avoid vague one-word labels like <em>"Low / Medium / High"</em>.
+          </li>
+        </ul>
+      </div>
+
+      <div class="help-section-card">
+        <h3>2. Best Practices for Prompting, Weights &amp; Multi-Ranking</h3>
+        <ul class="help-bullet-list">
+          <li>
+            <strong>Ask observable abstract-level questions:</strong> Ground criteria in information stated in titles and abstracts (organism, brain area, theory vs. experiment, methodology) rather than details buried in full-text methods.
+          </li>
+          <li>
+            <strong>Keep each query focused on one concept:</strong> Instead of one giant compound prompt, create modular queries (e.g. <em>Neuroscience Core</em>, <em>Primate Experiments</em>, <em>Spiking &amp; Plasticity</em>). You can then combine different subsets into separate <strong>Multi-Ranking Tabs</strong> with zero extra API calls!
+          </li>
+          <li>
+            <strong>Use negative weights for semantic penalties:</strong> Set a negative weight (e.g. <code>w = -1.5</code>) on unwanted study types such as <em>"Uses fMRI or EEG"</em> or <em>"Is a narrative review, commentary, or editorial rather than original research"</em>.
+          </li>
+          <li>
+            <strong>Combine with Text Queries &amp; the Tester:</strong> Offload exact author names, specific keywords (<code>neur*</code>), and errata to free <strong>Text Queries</strong>, and test new decision prompts on 2–3 real abstracts in the <strong>Individual Query Tester</strong> before scoring your full feed.
+          </li>
+        </ul>
+      </div>
+
+      <div class="modal-actions">
+        <button type="button" class="btn btn-primary" id="btn-ok-jev-query-help">Got It</button>
       </div>
     </div>
   </dialog>

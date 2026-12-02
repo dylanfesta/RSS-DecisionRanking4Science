@@ -24,9 +24,9 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
 pub const POLITE_USER_AGENT: &str = concat!(
-    "SmartRSSReader/",
+    "RSS-DecisionRanking4Science/",
     env!("CARGO_PKG_VERSION"),
-    " (+https://github.com/dylanfesta/RSS-Sci-Jev-Reader; scholarly-rss-reader)"
+    " (+https://github.com/dylanfesta/RSS-DecisionRanking4Science; scholarly-rss-reader)"
 );
 
 const MAX_CONCURRENT_ENRICHMENTS: usize = 4;
@@ -1096,10 +1096,9 @@ async fn fetch_semanticscholar_abstract(
     let base = endpoints.semanticscholar_api_url.trim_end_matches('/');
     let paper_id = if let Some(d) = doi.filter(|s| !s.is_empty()) {
         format!("DOI:{}", encode_doi_path(d))
-    } else if let Some(aid) = arxiv_id.filter(|s| !s.is_empty()) {
-        format!("ARXIV:{}", percent_encode_component(aid))
     } else {
-        return None;
+        let aid = arxiv_id.filter(|s| !s.is_empty())?;
+        format!("ARXIV:{}", percent_encode_component(aid))
     };
 
     let url = format!("{}/paper/{}?fields=title,abstract", base, paper_id);
@@ -1780,6 +1779,7 @@ fn strip_duplicated_standfirst_suffix(candidate: &str, orig_effective: &str) -> 
     cand_trim.to_string()
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn enrich_single_entry(
     client: &reqwest::Client,
     html_client: &reqwest::Client,
@@ -1933,10 +1933,7 @@ async fn enrich_single_entry(
     None
 }
 
-fn collect_enrichment_candidates(
-    entries: &[Value],
-    endpoints: &EnricherEndpoints,
-) -> Vec<(
+type EnrichmentCandidate = (
     usize,
     String,
     String,
@@ -1944,7 +1941,12 @@ fn collect_enrichment_candidates(
     String,
     Option<String>,
     Option<String>,
-)> {
+);
+
+fn collect_enrichment_candidates(
+    entries: &[Value],
+    endpoints: &EnricherEndpoints,
+) -> Vec<EnrichmentCandidate> {
     let mut candidates = Vec::new();
     for (idx, entry) in entries.iter().enumerate() {
         let title = entry
@@ -2400,7 +2402,7 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
         let nrn_html = r#"<!DOCTYPE html>
 <html lang="en">
 <head>
-  <meta property="og:description" content="The capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Conway et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits." />
+  <meta property="og:description" content="The capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Doe et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits." />
   <meta name="dc.description" content="The ability to learn environmental regularities &#8212; statistical learning &#8212; is crucial for language, cognition and behaviour." />
 </head>
 <body>
@@ -2518,7 +2520,7 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
                 "title": "The what, how and where of statistical learning: a neurocognitive synthesis",
                 "link": format!("http://{}/articles/s41583-026-01100-x", addr),
                 "doi": "10.1038/s41583-026-01100-x",
-                "summary": "Nature Reviews Neuroscience, Published online: 25 November 2026; doi:10.1038/s41583-026-01100-x\nThe capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Conway et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits.",
+                "summary": "Nature Reviews Neuroscience, Published online: 25 November 2026; doi:10.1038/s41583-026-01100-x\nThe capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Doe et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits.",
             }),
             json!({
                 "title": "Highly selective visual circuits in mouse frontal cortex",
@@ -2541,7 +2543,7 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
         let abs0 = batch[0]["summary"].as_str().unwrap();
         assert!(abs0.starts_with("The ability to learn environmental regularities — statistical learning — is crucial"));
         assert!(abs0.contains("Marr’s levels of analysis"));
-        assert!(!abs0.contains("Conway et al. consider"));
+        assert!(!abs0.contains("Doe et al. consider"));
         assert!(!abs0.contains("Published online:"));
 
         // Entry 1: pure 73-word abstract from #Abs1-content without standfirst appended
@@ -2646,7 +2648,7 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
             "title": "The what, how and where of statistical learning: a neurocognitive synthesis",
             "link": "https://www.nature.com/articles/s41583-026-01100-x",
             "doi": "10.1038/s41583-026-01100-x",
-            "summary": "Nature Reviews Neuroscience, Published online: 25 November 2026; doi:10.1038/s41583-026-01100-x\nThe capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Conway et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits."
+            "summary": "Nature Reviews Neuroscience, Published online: 25 November 2026; doi:10.1038/s41583-026-01100-x\nThe capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Doe et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits."
         })];
 
         let enriched = enrich_entries_missing_abstracts(&mut batch, &endpoints).await;
@@ -2654,6 +2656,6 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
         let abs = batch[0]["summary"].as_str().unwrap();
         assert!(abs.contains("Marr’s levels of analysis"));
         assert!(abs.contains("the medial temporal lobe"));
-        assert!(!abs.contains("Conway et al. consider"));
+        assert!(!abs.contains("Doe et al. consider"));
     }
 }

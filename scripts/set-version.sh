@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# SmartRSSReader — Single-command version manager
+# RSS-DecisionRanking4Science — Single-command version manager
 #
 # Usage:
 #   ./scripts/set-version.sh                  # Show & verify current version across all files
@@ -78,7 +78,7 @@ expected_tauri_ver = to_tauri_msi_version(current_cargo_ver)
 
 if arg in ("", "--check", "check", "--current", "current"):
     in_sync = (current_cargo_ver == current_pkg_ver and current_tauri_ver == expected_tauri_ver)
-    print(f"Current SmartRSSReader version: {current_cargo_ver}")
+    print(f"Current RSS-DecisionRanking4Science version: {current_cargo_ver}")
     print(f"  src-tauri/Cargo.toml      : {current_cargo_ver}")
     print(f"  src-tauri/tauri.conf.json : {current_tauri_ver} (expected {expected_tauri_ver} for WiX MSI)")
     print(f"  package.json              : {current_pkg_ver}")
@@ -188,14 +188,14 @@ if index_html.exists():
 if cargo_lock.exists():
     lock_raw = cargo_lock.read_text(encoding="utf-8")
     lock_raw = re.sub(
-        r'(name\s*=\s*"smart-rss-reader"\s*\nversion\s*=\s*")([^"]+)(")',
+        r'(name\s*=\s*"rss-decisionranking4science"\s*\nversion\s*=\s*")([^"]+)(")',
         rf"\g<1>{new_ver}\g<3>",
         lock_raw,
         count=1,
     )
     cargo_lock.write_text(lock_raw, encoding="utf-8")
 
-print(f"Updated SmartRSSReader version: {current_cargo_ver} -> {new_ver}")
+print(f"Updated RSS-DecisionRanking4Science version: {current_cargo_ver} -> {new_ver}")
 print("  ✓ src-tauri/Cargo.toml")
 print("  ✓ src-tauri/Cargo.lock")
 print(f"  ✓ src-tauri/tauri.conf.json ({new_tauri_ver})")
@@ -203,6 +203,6 @@ print("  ✓ package.json")
 print("  ✓ src/index.html")
 print(
     f"\nNote: Existing users upgrading to v{new_ver} will automatically have their previous "
-    f"DB, encrypted keys, and a TOML export backed up under ~/SmartRSSReader/backups/v{current_cargo_ver}/."
+    f"DB, encrypted keys, and a TOML export backed up under ~/RSS-DecisionRanking4Science/backups/v{current_cargo_ver}/."
 )
 PY

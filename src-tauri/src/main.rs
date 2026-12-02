@@ -2,7 +2,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use clap::Parser;
-use smart_rss_reader_lib::agent_cli::{run_agent_cli_from_args, CliArgs};
+use rss_decisionranking4science_lib::agent_cli::{run_agent_cli_from_args, CliArgs};
 
 fn main() {
     let args = CliArgs::parse();
@@ -11,7 +11,9 @@ fn main() {
         std::process::exit(code);
     }
     #[cfg(all(feature = "desktop", not(test)))]
-    smart_rss_reader_lib::run_tauri_app(args.data_dir);
+    rss_decisionranking4science_lib::run_tauri_app(args.data_dir);
     #[cfg(not(all(feature = "desktop", not(test))))]
-    eprintln!("SmartRSSReader built in headless CLI mode. Pass a subcommand (e.g. `feeds list`).");
+    eprintln!(
+        "RSS-DecisionRanking4Science built in headless CLI mode. Pass a subcommand (e.g. `feeds list`)."
+    );
 }

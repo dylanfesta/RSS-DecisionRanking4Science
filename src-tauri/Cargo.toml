@@ -1,18 +1,18 @@
 [package]
-name = "smart-rss-reader"
-version = "0.1.0-alpha.7"
+name = "rss-decisionranking4science"
+version = "0.2.0-alpha.1"
 license = "CC0-1.0"
-repository = "https://github.com/dylanfesta/RSS-Sci-Jev-Reader"
-description = "Scientific RSS reader with OpenRouter Jev decision ranking (Multi-Platform Tauri v2)"
-authors = ["SmartRSSReader"]
+repository = "https://github.com/dylanfesta/RSS-DecisionRanking4Science"
+description = "Scientific RSS reader with decision-model relevance ranking (Multi-Platform Tauri v2)"
+authors = ["RSS-DecisionRanking4Science"]
 edition = "2021"
 
 [lib]
-name = "smart_rss_reader_lib"
+name = "rss_decisionranking4science_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 
 [[bin]]
-name = "smart-rss-reader"
+name = "rss-decisionranking4science"
 path = "src/main.rs"
 
 [features]

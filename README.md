@@ -1,124 +1,184 @@
-# SmartRSSReader
+# RSS-DecisionRanking4Science
 
-[![Download Latest Release](https://img.shields.io/github/v/release/dylanfesta/RSS-Sci-Jev-Reader?include_prereleases&label=Download%20Desktop%20App&style=for-the-badge&logo=github&color=2ea44f)](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest)
+[![Download Latest Release](https://img.shields.io/github/v/release/dylanfesta/RSS-DecisionRanking4Science?include_prereleases&label=Download%20Desktop%20App&style=for-the-badge&logo=github&color=2ea44f)](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest)
+[![Read Documentation](https://img.shields.io/badge/Documentation-GitHub%20Pages-2563eb?style=for-the-badge&logo=readthedocs&logoColor=white)](https://dylanfesta.github.io/RSS-DecisionRanking4Science/)
 
+[![Docs Deployment](https://github.com/dylanfesta/RSS-DecisionRanking4Science/actions/workflows/docs.yml/badge.svg)](https://github.com/dylanfesta/RSS-DecisionRanking4Science/actions/workflows/docs.yml)
 [![License: CC0-1.0](https://img.shields.io/badge/License-CC0_1.0-lightgrey.svg)](http://creativecommons.org/publicdomain/zero/1.0/)
-[![Status: Experimental Alpha](https://img.shields.io/badge/status-alpha%20%2F%20untested-orange.svg)](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest)
-[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#download-pre-built-desktop-app)
+[![Status: Experimental Alpha](https://img.shields.io/badge/status-alpha%20%2F%20untested-orange.svg)](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest)
+[![Platforms](https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-blue.svg)](#download-desktop-app)
 
-**SmartRSSReader** is a local desktop app that turns noisy scientific feeds into a personalized, ranked reading list in two simple steps:
+## Intro
 
-1. **Select the RSS feeds** of all the scientific journals and preprint servers you follow (e.g., *Nature*, *Science*, *Neuron*, *arXiv*, *bioRxiv*).
-2. **Define an arbitrary number of selection criteria**—both positive boosts (topics or methods you care about) and negative penalties (topics or methods you want to filter out)—to give every new paper a combined relevance score.
+This started as a small app I made for myself, and it slowly expanded into the current version as I added more features and ideas.
 
-### Why is it so fast and cheap? (What is TypeSafe Jev?)
+The problem: each week, hundreds of new papers pop up in a constant deluge. Keeping up with the literature is next to impossible.
 
-Instead of asking a slow, chatty Large Language Model to write essays or JSON about every paper, SmartRSSReader uses **[TypeSafe Jev](https://openrouter.ai/typesafe)** (via OpenRouter)—a specialized decision model built strictly for structured evaluation rather than text generation.
+There are plenty of excellent platforms built around article recommendation (likely more powerful than what I propose here), but they are paywalled, and their algorithms are often opaque and difficult to steer.
 
-Given a paper's title and abstract alongside your custom criteria, Jev skips prose generation entirely and directly outputs calibrated probabilities (for Yes/No questions or multi-level rubrics) in a single pass. Because it doesn't waste tokens "talking," scoring hundreds of newly published papers against multiple criteria is **extremely fast and costs fractions of a cent**—plus SmartRSSReader remembers every paper it has already seen, so you never pay to score the same paper twice, and changing criterion weights re-ranks your entire feed instantly offline.
+What if you could write your own recommendation and ranking algorithms, run them (almost) for free, and see the outcome in full transparency?
+
+The idea behind **RSS-DecisionRanking4Science** is simple:
+
+1. Follows your scientific field's journals through RSS feeds.
+2. Tries to download the full abstract when it is not provided in the RSS feed.
+3. Runs a completely transparent set of queries on each abstract. Those can be classic filters (searching for specific authors or words) or **based on a decision model (Jev)**.
+4. The papers are processed and appear in ranked order, with a detailed breakdown of the ranking score.
+5. Multiple ranking profiles are possible (so that you can follow multiple subfields).
+
+*This work was supported in part by complimentary access to Google Antigravity and Gemini 4 Carbon to accelerate scientific workflows. I thank the Antigravity team for their generosity.*
 
 > [!WARNING]
 > **Experimental Alpha Software & API Spending Limits**
->
-> - **API Key Safety:** In my testing, running all queries combined across my feeds did not cost more than **~5 cents**. However, because this software is **not thoroughly tested** (a bug or misconfigured feed could theoretically trigger unexpected requests), I strongly recommend **always using API keys that have a maximum spending limit** (for example, setting a small USD credit cap on your OpenRouter key).
-> - **Early Alpha Status:** Expect rough edges, breaking changes, or incomplete behavior across diverse environments and operating systems. Provided strictly as-is—use at your own risk!
+> - **API Key Safety:** Scoring new papers across several queries typically costs only a few cents, and seen/archived papers are never re-scored. Because this alpha software is **not thoroughly tested**, **always use API keys configured with a small maximum spending limit** (e.g., a \$1–\$5 cap on OpenRouter or NanoGPT).
+> - **Provided As-Is:** Expect rough edges and breaking changes across diverse environments. Released under CC0-1.0 without warranty—use at your own risk!
 
-## Download Pre-Built Desktop App
+---
 
-No Rust or Node.js setup required—grab the pre-built installer for your operating system directly below, or browse [**All Releases & Changelogs →**](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest).
+## Download Desktop App
+
+Grab the pre-built installer for your platform below, or browse [**All Releases →**](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest). For first-launch OS notes (macOS Gatekeeper `xattr -cr`, Windows SmartScreen, Linux `.AppImage`), query syntax tables, and a 5-minute walkthrough, see the **[Full User Documentation →](https://dylanfesta.github.io/RSS-DecisionRanking4Science/)**.
 
 | Operating System | Primary Installer (1-Click Download) | Alternative Formats |
 | :--- | :--- | :--- |
-| **Windows** (x64) | [**⬇ Download `.exe` Setup**](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest/download/SmartRSSReader_Windows_x64-setup.exe) | [`.msi` Installer](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest/download/SmartRSSReader_Windows_x64.msi) |
-| **macOS** (Apple Silicon M1–M4) | [**⬇ Download `.dmg` (Apple Silicon)**](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest/download/SmartRSSReader_macOS_AppleSilicon.dmg) | — |
-| **macOS** (Intel) | [**⬇ Download `.dmg` (Intel x64)**](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest/download/SmartRSSReader_macOS_Intel.dmg) | — |
-| **Linux** (x86_64) | [**⬇ Download `.deb` (Ubuntu / Debian)**](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest/download/SmartRSSReader_Linux_amd64.deb) | [`.AppImage` (Universal)](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest/download/SmartRSSReader_Linux_amd64.AppImage) · [`.rpm` (Fedora / RHEL)](https://github.com/dylanfesta/RSS-Sci-Jev-Reader/releases/latest/download/SmartRSSReader_Linux_x86_64.rpm) |
+| **Windows** (x64) | [**⬇ Download `.exe` Setup**](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest/download/RSS-DecisionRanking4Science_Windows_x64-setup.exe) | [`.msi` Installer](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest/download/RSS-DecisionRanking4Science_Windows_x64.msi) |
+| **macOS** (Apple Silicon M1–M4) | [**⬇ Download `.dmg` (Apple Silicon)**](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest/download/RSS-DecisionRanking4Science_macOS_AppleSilicon.dmg) | — |
+| **macOS** (Intel x64) | [**⬇ Download `.dmg` (Intel x64)**](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest/download/RSS-DecisionRanking4Science_macOS_Intel.dmg) | — |
+| **Linux** (x86_64) | [**⬇ Download `.deb` (Ubuntu / Debian)**](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest/download/RSS-DecisionRanking4Science_Linux_amd64.deb) | [`.AppImage` (Universal)](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest/download/RSS-DecisionRanking4Science_Linux_amd64.AppImage) · [`.rpm` (Fedora / RHEL)](https://github.com/dylanfesta/RSS-DecisionRanking4Science/releases/latest/download/RSS-DecisionRanking4Science_Linux_x86_64.rpm) |
 
-### macOS Installation Note (Gatekeeper / `xattr`)
+**Documentation Quick Links:**
+[Installation & OS Notes](https://dylanfesta.github.io/RSS-DecisionRanking4Science/installation/) · [First 5 Minutes](https://dylanfesta.github.io/RSS-DecisionRanking4Science/getting-started/) · [Feeds & Abstract Waterfall](https://dylanfesta.github.io/RSS-DecisionRanking4Science/feeds-and-enrichment/) · [Queries & Syntax](https://dylanfesta.github.io/RSS-DecisionRanking4Science/queries-and-scoring/) · [Multi-Ranking Tabs](https://dylanfesta.github.io/RSS-DecisionRanking4Science/rankings-and-archive/) · [AI Agents, CLI & TOML](https://dylanfesta.github.io/RSS-DecisionRanking4Science/ai-agents-cli-and-toml/)
 
-Because these alpha binaries are not code-signed or notarized with a paid Apple Developer certificate yet, macOS Gatekeeper will block the app on first launch (or show a misleading *"SmartRSSReader is damaged and can't be opened"* message).
+---
 
-To run SmartRSSReader on macOS:
-1. Open the downloaded `.dmg` and drag **`SmartRSSReader.app`** into your **`Applications`** folder.
-2. Open **Terminal** and remove the macOS quarantine attribute:
-   ```bash
-   xattr -cr /Applications/SmartRSSReader.app
-   ```
-3. Launch **SmartRSSReader** normally from **Applications**.
+## Possible FAQs
 
-<details>
-<summary><strong>First-launch notes for Windows & Linux</strong></summary>
+### Is this a general-purpose RSS reader?
 
-- **Windows**: Because the installer is not code-signed yet, if Windows Defender SmartScreen appears, click **More info** → **Run anyway**.
-- **Linux `.AppImage`**: Make the file executable before launching (`chmod +x SmartRSSReader_Linux_amd64.AppImage && ./SmartRSSReader_Linux_amd64.AppImage`).
+Definitely not! I tested it *only* on RSS feeds from scientific journals, with specific fields such as author, abstract, and DOI.
 
-</details>
+There are many excellent free and open-source RSS readers with text-based filters. For example, I use [NotQuiteRSS](https://github.com/birdie-github/notquiterss).
 
-## Key Features
+### I really like the current list of papers that popped up—can I save it permanently?
 
-- **Expandable RSS Feeds List + Tags + Live Test/Preview**:
-  - Organize scientific journal RSS/Atom/RDF feeds with categories and custom tags, edit them inline, and live-preview entries before saving.
-- **Human-Readable TOML Config Export & Import**:
-  - Back up, share, or migrate your entire RSS feed list (including categories & tags) and Jev filter rules via clean `.toml` files—with interactive conflict resolution (Override Yes/No, Override All, Skip, or Cancel) in both the desktop UI and Agent CLI (`./smart-rss config export|import`).
-- **Expandable Jev Queries (Yes/No & `score`) + Positive/Negative Weights**:
-  - Configure binary (`noul`) and multi-level rubric (`score`) queries with positive boosts or negative penalties. Outputs are normalized to `[0.0, 1.0]`, and changing weights immediately recalculates paper rankings offline while preserving historical query snapshots on already-scored papers.
-- **Interactive Individual Jev Query Tester**:
-  - Pick an RSS feed, pick an entry from that feed, choose a Jev query, and inspect the live Jev probability distribution and weighted score with one click.
-- **Native Decision-Model Providers (`systemone` & `openai_decisions` Wire Protocols)**:
-  - Dedicated support for true structured decision models (zero chat-completion prose workarounds)—including **OpenRouter** (`typesafe/jev-1.14`, `cloudflare/clef`, `perplexity/pplx-decider`), **NanoGPT**, **OfoxAI**, **TypeSafe AI**, **Perplexity Decisions**, **OpenAI Decisions**, and custom/local endpoints with directly editable API URLs and model names.
-- **Password-Encrypted Multi-Provider API Keys (`AES-256-GCM` + `PBKDF2-HMAC-SHA256`)**:
-  - Encrypted at rest in `secrets.enc` (600,000 PBKDF2 iterations, binary-compatible with the Python version) and unlocked into RAM with your password when using the app, storing separate keys per provider under your master password.
-- **Incremental Memory (New Entries Only) & 1-Month Archive Retention**:
-  - Remembers all seen RSS entries in `smart_rss.db` across both the **Ranked Feed** and the **Archive**, ensuring feed updates only run Jev queries on genuinely new papers. Automatically prunes archived entries older than 30 days on startup.
+No. This app is intended as a way to discover fresh new papers on a daily or weekly basis. I suggest saving and organizing the papers of interest in a citation manager like Zotero. **Archived papers are automatically deleted after 30 days.**
 
-## Where Your Database Lives & Using Natural Language with AI
+### Can I use this app for literature search?
 
-On first launch, SmartRSSReader automatically creates a single **Data & AI Skills Folder** named `SmartRSSReader` inside your home directory (unless you choose a custom location via **🤖 AI Skills & Info → Change Folder...**).
+No. Right now, the app reads papers exclusively from the RSS feeds specified.
 
-Assuming your username is **Jane Doe** (`janedoe`), your SQLite database (`smart_rss.db`) and encrypted API keys (`secrets.enc`) are created by default at:
+### What do you mean, it's not free?
 
-| Platform | Default Folder | Database File |
-| :--- | :--- | :--- |
-| **Linux** | `/home/janedoe/SmartRSSReader` | `/home/janedoe/SmartRSSReader/smart_rss.db` |
-| **macOS** | `/Users/janedoe/SmartRSSReader` | `/Users/janedoe/SmartRSSReader/smart_rss.db` |
-| **Windows** | `C:\Users\janedoe\SmartRSSReader` | `C:\Users\janedoe\SmartRSSReader\smart_rss.db` |
+This app requires sending queries to a decision model for each rule and each abstract. You can pick the provider you prefer, but it must provide a decision model like Jev. If you prefer to avoid that, you can simply use your own local decision model (not tested).
 
-### Manage Feeds & Queries in Natural Language
+### I am poor, bye.
 
-The exact folder path currently in use is always shown at the top of the app inside the **🤖 AI Skills & Info** panel (with **Copy Path** and **Open Folder** buttons).
+No, wait! In my tests, using this app costs only a few cents per week. Ask a friend or a colleague for an API key from OpenRouter or NanoGPT with spending capped at \$1 and see how far it can get you.
 
-Alongside `smart_rss.db`, the app automatically places ready-to-use AI instructions (`AGENTS.md`, `GEMINI.md`, `CLAUDE.md`, `.agents/skills/`) and a local CLI wrapper (`./smart-rss` or `smart-rss.cmd`) directly into that same folder.
+### Cool idea! Let me copy it and implement it in my closed-source platform, obviously behind a subscription! And of course never ever mentioning this repository.
 
-To manage your reader with natural language—with zero extra setup:
-1. Check the folder path shown in **🤖 AI Skills & Info** (or click **Copy Path**).
-2. Open any AI coding assistant (**Antigravity**, **Claude Code**, **Gemini CLI**, **Cursor**, **Codex**, etc.) in that folder.
-3. Ask in plain English—for example:
-   - *"Add the Nature Neuroscience and Neuron RSS feeds, and test them first."*
-   - *"Penalize papers that primarily rely on fMRI or EEG."*
-   - *"Boost papers with strong computational modeling."*
+... 🥲
 
-Any changes your AI assistant makes to `smart_rss.db` show up **live** in the open SmartRSSReader window.
+---
 
-## Quick Start (Development & Build)
+## Technical Architecture & Developer Guide
+
+If you are cloning this repository to hack on the codebase, run headless CLI pipelines, or build custom binaries, everything below is self-contained.
+
+### Repository Layout
+
+```text
+RSS-DecisionRanking4Science/
+├── src/                               # Vanilla HTML/CSS/JS frontend (embedded via include_str!)
+│   ├── index.html                     # Single-window layout, ranking bar, tester & native <dialog> modals
+│   ├── styles.css                     # Light/Dark CSS custom-property theme
+│   └── app.js                         # Client-side ranking projection, state & Tauri IPC / HTTP bridge
+├── src-tauri/                         # Rust backend (Tauri v2 + Axum loopback server + clap CLI)
+│   ├── Cargo.toml                     # Crate `rss-decisionranking4science` (`desktop` feature default)
+│   ├── tauri.conf.json                # Bundle metadata & window config
+│   └── src/
+│       ├── main.rs                    # Dual entrypoint: subcommand -> CLI; no args -> Tauri GUI
+│       ├── lib.rs                     # AppState, Tauri IPC + 127.0.0.1:8765 Axum REST router & tests
+│       ├── database.rs                # SQLite WAL schema, migrations, snapshots & subset projection
+│       ├── sqlite_conn.rs             # Thin FFI wrapper around libsqlite3-sys (bundled SQLite)
+│       ├── jev_client.rs              # `systemone` & `openai_decisions` wire protocols + 9 presets
+│       ├── text_query.rs              # Accent-invariant `text_author` & `text_title_abstract` engine
+│       ├── rss_service.rs             # RSS 2.0, Atom 1.0 & RDF RSS 1.0 parser + SHA-256 entry UIDs
+│       ├── abstract_enricher.rs       # 7-stage waterfall (arXiv/Crossref/OpenAlex/PubMed/EPMC/S2/HTML)
+│       ├── config_toml.rs             # Human-readable TOML export/import + conflict detection
+│       ├── version_manager.rs         # Automatic `backups/v<ver>/` snapshots & rolling TOML recovery
+│       ├── crypto_store.rs            # PBKDF2-HMAC-SHA256 (600k iter) + AES-256-GCM key store
+│       ├── skills_provisioner.rs      # Provisions `~/RSS-DecisionRanking4Science` skills & wrappers
+│       └── agent_cli.rs               # `clap` CLI (`feeds`, `queries`, `rankings`, `config`, etc.)
+├── .agents/skills/                    # Embedded AI Agent skills (`manage-rss-feeds`, `manage-text-queries`,
+│                                      # `manage-decision-queries`, `import-export-config`)
+├── docs/ & mkdocs.yml                 # MkDocs Material documentation source
+├── scripts/set-version.sh             # Single-command SemVer + WiX MSI version synchronizer
+└── rss-dr4s                           # Local developer CLI wrapper script
+```
+
+### Key Design Details
+
+- **Single Binary (Desktop GUI + Headless CLI)**: Running `rss-decisionranking4science` with no subcommands launches the Tauri v2 desktop window, starts a loopback HTTP server on `127.0.0.1:8765`, and watches `rss_ranking.db` (`-wal` mtime/size) so external CLI edits update the UI live. Passing any subcommand executes synchronously as a JSON CLI and exits.
+- **Data & AI Skills Folder**: Defaults to `~/RSS-DecisionRanking4Science` (override via `--data-dir <path>` or `RSS_DR4S_DATA_DIR`). Stores `rss_ranking.db` (WAL mode), `secrets.enc`, `./rss-dr4s`, `AGENTS.md`, and `.agents/skills/*`.
+- **Normalized Scoring & On-the-Fly Multi-Ranking**: All query types (`noul`, `score`, `text_author`, `text_title_abstract`) store $s_{e,q} \in [0, 1]$ plus point-in-time query snapshots in `entry_scores` (no cascading delete FK to `queries`). Each ranking tab selects $Q_r \subseteq Q$ and computes $R_r(e) = \sum_{q \in Q_r} w_q \cdot s_{e,q}$ in memory without re-querying Decision APIs.
+
+### Build, Test & Run Commands
+
+**Prerequisites:** Rust (stable) and Node.js (LTS). For desktop GUI builds on Linux, install Tauri v2 system packages (`libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libssl-dev xdg-utils` on Ubuntu/Debian, or `webkit2gtk4.1-devel libappindicator-gtk3-devel librsvg2-devel openssl-devel` on Fedora).
 
 ```bash
-# 1. Run the Rust unit & integration test suite
-cd src-tauri && cargo test
+# 1. Run the full Rust unit & integration test suite + lints
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+node --check src/app.js
 
 # 2. Launch the Tauri desktop app in development mode
 cargo run --manifest-path src-tauri/Cargo.toml
 
-# 3. Or use the headless Agent CLI directly
-./src-tauri/target/debug/smart-rss-reader feeds list
-./src-tauri/target/debug/smart-rss-reader queries list
+# 3. Build production OS installer bundles (.deb, .rpm, .AppImage, .dmg, .exe, .msi)
+npm install
+npm run build
+
+# 4. Build headless CLI binary ONLY (no WebKitGTK / GUI dependencies needed)
+cargo build --release --manifest-path src-tauri/Cargo.toml --no-default-features
+
+# 5. Bump or verify version sync across Cargo.toml, tauri.conf.json, package.json & index.html
+./scripts/set-version.sh --check
+./scripts/set-version.sh alpha   # or explicit SemVer, e.g. 0.2.0-alpha.1
+
+# 6. Preview or strict-build the MkDocs documentation site locally
+pip install mkdocs-material
+mkdocs serve
+mkdocs build --strict
 ```
 
-## Acknowledgments
+### Headless CLI Quick Reference (`./rss-dr4s`)
 
-This work was supported in part by complimentary access to Google Antigravity and Gemini 4 Carbon to accelerate scientific workflows.
+```bash
+# Manage feeds & preview XML
+./rss-dr4s feeds list
+./rss-dr4s feeds test --url "https://www.nature.com/neuro.rss" --max-entries 5
+./rss-dr4s feeds add --url "https://www.nature.com/neuro.rss" --category "Neuroscience" --tags "neuro" --test
+
+# Add local Text queries (0 API calls) & Decision-Model queries
+./rss-dr4s queries set --name "Key Authors" --type text_author --weight 2.0 --instructions "J Doe OR Sofia Muller"
+./rss-dr4s queries set --name "Spiking Keywords" --type text_title_abstract --weight 1.5 --instructions 'neur* AND (spik* OR "synaptic plasticity") -fmri'
+./rss-dr4s queries set --name "fMRI/EEG Penalty" --type noul --weight -1.5 --instructions "Does this paper primarily rely on fMRI or EEG data?"
+
+# Customize primary ranking or create custom Multi-Ranking tabs
+./rss-dr4s rankings list
+./rss-dr4s rankings set --name "Spiking & Authors" --queries "Key Authors" "Spiking Keywords"
+./rss-dr4s entries list --status active --ranking "Spiking & Authors" --limit 10
+
+# Configure Decision-Model providers & portable TOML configs
+./rss-dr4s providers list
+./rss-dr4s config export --file ./rss_ranking_config.toml
+./rss-dr4s config import --file ./rss_ranking_config.toml --dry-run
+```
+
+---
 
 ## License
 
-This project is dedicated to the public domain under **[CC0 1.0 Universal (CC0-1.0)](./LICENSE)**. You may copy, modify, distribute, and use the work, even for commercial purposes, all without asking permission—provided strictly **as-is**, without warranty of any kind.
-
-
+Dedicated to the public domain under **[CC0 1.0 Universal (CC0-1.0)](./LICENSE)**. Provided strictly **as-is**, without warranty of any kind.

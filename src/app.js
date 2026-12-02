@@ -17,6 +17,7 @@ const state = {
     total_remembered_entries: 0,
     feeds: 0,
     queries: 0,
+    rankings: 0,
   },
   settings: {
     ai_provider: "openrouter",
@@ -29,14 +30,14 @@ const state = {
     custom_portal_url: "",
   },
   exportTomlText: "",
-  exportSuggestedFilename: "smart_rss_config.toml",
+  exportSuggestedFilename: "rss_ranking_config.toml",
   importFlow: null,
   providers: [],
   activeProvider: null,
   workspace: {
     app_version: "0.1.0",
-    data_dir: "~/SmartRSSReader",
-    backups_dir: "~/SmartRSSReader/backups",
+    data_dir: "~/RSS-DecisionRanking4Science",
+    backups_dir: "~/RSS-DecisionRanking4Science/backups",
     version_backups: [],
     skills_provisioned: true,
     files: [],
@@ -44,6 +45,18 @@ const state = {
   upgradeNoticeShown: false,
   feeds: [],
   queries: [],
+  defaultRanking: {
+    id: "default",
+    is_default: true,
+    name: "Default Ranking",
+    use_all_queries: true,
+    query_ids: [],
+  },
+  rankings: [],
+  activeRankingId: "default",
+  rankingSubsetExpanded: true,
+  renamingRankingId: null,
+  allActiveEntries: [],
   activeEntries: [],
   archivedEntries: [],
   testerEntries: [],
@@ -103,6 +116,32 @@ function escapeGtkLabel(value) {
   return escapeHtml(String(value).replace(/\s*&\s*/g, " and "));
 }
 
+function round4(value) {
+  return Math.round(Number(value || 0) * 10000) / 10000 || 0;
+}
+
+function round1(value) {
+  return Math.round(Number(value || 0) * 10) / 10 || 0;
+}
+
+function isTextQueryType(qtype) {
+  return qtype === "text_author" || qtype === "text_title_abstract";
+}
+
+function formatQueryTypeShort(qtype) {
+  if (qtype === "text_author") return "Author Text";
+  if (qtype === "text_title_abstract") return "Title/Abstract";
+  if (qtype === "score") return "Score";
+  return "Yes/No";
+}
+
+function formatQueryTypeBadge(qtype) {
+  if (qtype === "text_author") return "Author Text";
+  if (qtype === "text_title_abstract") return "Title/Abstract Text";
+  if (qtype === "score") return "Score (rubric)";
+  return "Yes/No (noul)";
+}
+
 function showToast(message, type = "info") {
   const container = document.getElementById("toast-container");
   if (!container) return;
@@ -142,10 +181,11 @@ function showCoalescedEntryToast(kind, delta = 1) {
         ? "Entry moved to Archive."
         : `${slot.count} entries moved to Archive.`;
   } else {
+    const primaryName = state.defaultRanking?.name || "Default Ranking";
     slot.el.textContent =
       slot.count === 1
-        ? "Entry restored to Ranked Feed."
-        : `${slot.count} entries restored to Ranked Feed.`;
+        ? `Entry restored to ${primaryName}.`
+        : `${slot.count} entries restored to ${primaryName}.`;
   }
 
   if (slot.timer) clearTimeout(slot.timer);
@@ -228,13 +268,48 @@ async function apiFetch(path, options = {}) {
 
 // --- Navigation Tabs ---
 
-function switchTab(tabId) {
+function getCurrentNavTabId() {
+  const activePanel = document.querySelector(".tab-panel.active");
+  return activePanel ? activePanel.id : "tab-ranked";
+}
+
+function syncNavHighlight() {
+  const currentTabId = getCurrentNavTabId();
+  const activeRanking = getActiveRanking();
+  const activeRkKey =
+    activeRanking && !activeRanking.is_default ? String(activeRanking.id) : "default";
+
   document.querySelectorAll(".nav-tab").forEach((btn) => {
-    btn.classList.toggle("active", btn.dataset.tab === tabId);
+    const isActive = btn.classList.contains("ranking-tab")
+      ? currentTabId === "tab-ranked" && String(btn.dataset.rankingId || "default") === activeRkKey
+      : btn.dataset.tab === currentTabId;
+    btn.classList.toggle("active", isActive);
+    if (isActive) {
+      btn.setAttribute("aria-current", "page");
+    } else {
+      btn.removeAttribute("aria-current");
+    }
   });
+
+  const activeBadge = document.getElementById("nav-badge-active");
+  if (activeBadge) {
+    const isDefaultActive = currentTabId === "tab-ranked" && activeRkKey === "default";
+    activeBadge.classList.toggle("badge-muted", !isDefaultActive);
+  }
+}
+
+function switchTab(tabId) {
   document.querySelectorAll(".tab-panel").forEach((panel) => {
     panel.classList.toggle("active", panel.id === tabId);
   });
+  if (tabId !== "tab-ranked") {
+    const newRankingForm = document.getElementById("new-ranking-form");
+    if (newRankingForm && !newRankingForm.classList.contains("hidden")) {
+      newRankingForm.classList.add("hidden");
+      document.getElementById("btn-toggle-new-ranking")?.setAttribute("aria-expanded", "false");
+    }
+  }
+  syncNavHighlight();
 }
 
 // --- Header & Counts ---
@@ -245,7 +320,8 @@ function updateCountsUI(counts) {
   document.getElementById("stat-total-remembered").textContent = state.counts.total_remembered_entries;
   document.getElementById("stat-active-count").textContent = state.counts.active_entries;
   document.getElementById("stat-archived-count").textContent = state.counts.archived_entries;
-  document.getElementById("nav-badge-active").textContent = state.counts.active_entries;
+  const navBadgeActive = document.getElementById("nav-badge-active");
+  if (navBadgeActive) navBadgeActive.textContent = state.counts.active_entries;
   document.getElementById("nav-badge-archived").textContent = state.counts.archived_entries;
   document.getElementById("nav-badge-feeds").textContent = state.counts.feeds;
   document.getElementById("nav-badge-queries").textContent = state.counts.queries;
@@ -264,7 +340,7 @@ function updateAppVersionAndBackupsUI(appVersion, upgradeReport) {
 
   const backupsSummary = document.getElementById("version-backups-summary");
   if (backupsSummary) {
-    const dir = state.workspace.data_dir || "~/SmartRSSReader";
+    const dir = state.workspace.data_dir || "~/RSS-DecisionRanking4Science";
     const backups = Array.isArray(state.workspace.version_backups)
       ? state.workspace.version_backups
       : [];
@@ -293,7 +369,7 @@ function updateAppVersionAndBackupsUI(appVersion, upgradeReport) {
 function updateWorkspaceUI(ws) {
   if (!ws) return;
   state.workspace = { ...state.workspace, ...ws };
-  const dir = state.workspace.data_dir || "~/SmartRSSReader";
+  const dir = state.workspace.data_dir || "~/RSS-DecisionRanking4Science";
   const summaryPath = document.getElementById("info-summary-folder-path");
   const fullPath = document.getElementById("info-full-folder-path");
   const newFolderInput = document.getElementById("new-data-folder-input");
@@ -328,10 +404,10 @@ function initAiInfoFrame() {
   if (!details || !toggleBtn) return;
 
   // On first launch (or installation), automatically expand the Info / AI Skills frame
-  const onboardingSeen = localStorage.getItem("smart_rss_onboarding_seen");
+  const onboardingSeen = localStorage.getItem("rss_dr4s_onboarding_seen");
   if (!onboardingSeen) {
     details.open = true;
-    localStorage.setItem("smart_rss_onboarding_seen", "1");
+    localStorage.setItem("rss_dr4s_onboarding_seen", "1");
   }
 
   function syncExpandedState() {
@@ -390,7 +466,7 @@ function initAiInfoFrame() {
       try {
         const data = await apiFetch("/api/workspace/resync", { method: "POST" });
         updateWorkspaceUI(data);
-        showToast("Re-synced AGENTS.md, .agents/skills/*, and ./smart-rss in Data Folder!", "success");
+        showToast("Re-synced AGENTS.md, .agents/skills/*, and ./rss-dr4s in Data Folder!", "success");
       } catch (err) {
         showToast(err.message, "error");
       }
@@ -423,13 +499,16 @@ function initAiInfoFrame() {
       });
       updateWorkspaceUI(data);
       if (changeFolderForm) changeFolderForm.classList.add("hidden");
+      state.activeRankingId = "default";
+      state.renamingRankingId = null;
       await Promise.all([
         checkAuthStatus(false),
         loadSettings(),
         loadFeeds(),
         loadQueries(),
-        loadActiveEntries(),
+        loadRankings(),
       ]);
+      await loadActiveEntries();
       showToast(`Switched Data & AI Skills Folder to ${data.data_dir}`, "success");
     } catch (err) {
       showToast(err.message, "error");
@@ -736,7 +815,7 @@ function openAuthModal(forceSetup = false) {
     document.getElementById("unlock-password-input").value = "";
     unlockForm.classList.remove("hidden");
   } else {
-    document.getElementById("auth-modal-title").textContent = "Configure Jev Endpoint, Model & API Key";
+    document.getElementById("auth-modal-title").textContent = "Configure Decision Endpoint, Model & API Key";
     document.getElementById("setup-apikey-input").value = "";
     document.getElementById("setup-password-input").value = "";
     const apiUrlInp = document.getElementById("setup-provider-api-url");
@@ -782,6 +861,621 @@ async function checkAuthStatus(promptIfLocked = false) {
   }
 }
 
+// --- Multi-Ranking Tabs & On-the-Fly Subset Projection ---
+
+function getEffectiveDefaultRanking() {
+  const base = state.defaultRanking || {
+    id: "default",
+    is_default: true,
+    name: "Default Ranking",
+    use_all_queries: true,
+    query_ids: [],
+  };
+  const useAll = Boolean(base.use_all_queries);
+  const queryIds = useAll
+    ? state.queries.map((q) => Number(q.id))
+    : Array.isArray(base.query_ids)
+      ? base.query_ids.map((id) => Number(id))
+      : [];
+  return {
+    ...base,
+    id: "default",
+    is_default: true,
+    name: base.name || "Default Ranking",
+    use_all_queries: useAll,
+    query_ids: queryIds,
+  };
+}
+
+function getActiveRanking() {
+  if (
+    !state.activeRankingId ||
+    state.activeRankingId === "default" ||
+    state.activeRankingId === "all"
+  ) {
+    state.activeRankingId = "default";
+    return getEffectiveDefaultRanking();
+  }
+  const targetId = Number(state.activeRankingId);
+  const found = state.rankings.find((r) => Number(r.id) === targetId) || null;
+  if (!found) {
+    state.activeRankingId = "default";
+    return getEffectiveDefaultRanking();
+  }
+  return found;
+}
+
+function formatRankingSubtitleText(rk, selectedCount, totalCount) {
+  if (rk && rk.is_default && rk.use_all_queries) {
+    return `All ${totalCount} ${totalCount === 1 ? "query" : "queries"} included (auto-includes new queries) — scores & order update on the fly`;
+  }
+  return `${selectedCount} of ${totalCount} ${totalCount === 1 ? "query" : "queries"} in subset — scores & order update on the fly`;
+}
+
+function projectEntryForRanking(rawEntry, allowedSet) {
+  const allScores = Array.isArray(rawEntry.all_query_scores)
+    ? rawEntry.all_query_scores
+    : Array.isArray(rawEntry.query_scores)
+      ? rawEntry.query_scores
+      : [];
+
+  const escores =
+    allowedSet === null
+      ? allScores
+      : allScores.filter((qs) => allowedSet.has(Number(qs.query_id)));
+
+  let weightedSum = 0;
+  let entryPosWeight = 0;
+  let entryAbsWeight = 0;
+
+  for (const item of escores) {
+    if (!item.enabled) continue;
+    const w = Number(item.weight || 0);
+    weightedSum += Number(item.weighted_contribution || 0);
+    if (w > 0) entryPosWeight += w;
+    entryAbsWeight += Math.abs(w);
+  }
+
+  const denomWeight = entryPosWeight > 0 ? entryPosWeight : entryAbsWeight;
+  const relevancePct = denomWeight > 0 ? (weightedSum / denomWeight) * 100 : 0;
+  const isScored = escores.length > 0;
+
+  return {
+    ...rawEntry,
+    all_query_scores: allScores,
+    query_scores: escores,
+    weighted_score: round4(weightedSum),
+    max_possible_score: round4(entryPosWeight),
+    relevance_pct: round1(relevancePct),
+    is_scored: isScored,
+  };
+}
+
+function compareProjectedEntries(a, b) {
+  const aScored = a.is_scored ? 1 : 0;
+  const bScored = b.is_scored ? 1 : 0;
+  if (bScored !== aScored) return bScored - aScored;
+
+  const aW = Number(a.weighted_score || 0);
+  const bW = Number(b.weighted_score || 0);
+  if (bW !== aW) return bW - aW;
+
+  const aPub = String(a.published_at || "");
+  const bPub = String(b.published_at || "");
+  if (bPub !== aPub) return bPub < aPub ? -1 : 1;
+
+  return Number(b.id || 0) - Number(a.id || 0);
+}
+
+function computeFeedStatsFromEntriesJS(entries) {
+  const stats = {};
+  for (const e of entries) {
+    if (e.feed_id === null || e.feed_id === undefined) continue;
+    const key = String(Number(e.feed_id));
+    if (!stats[key]) {
+      stats[key] = { total: 0, scored_pcts: [] };
+    }
+    stats[key].total += 1;
+    if (e.is_scored) {
+      stats[key].scored_pcts.push(Number(e.relevance_pct || 0));
+    }
+  }
+  return stats;
+}
+
+function renderRankingQueryChips(selectedSet, idPrefix) {
+  if (state.queries.length === 0) {
+    return `<div class="muted-label">No queries configured yet — open <strong>Queries &amp; Tester</strong> to create Text or Decision queries.</div>`;
+  }
+  return state.queries
+    .map((q) => {
+      const qid = Number(q.id);
+      const isSelected = selectedSet.has(qid);
+      const wNum = Number(q.weight || 0);
+      const wStr = `${wNum > 0 ? "+" : ""}${wNum}`;
+      const disabledNote = q.enabled ? "" : " (disabled globally)";
+      const tooltip = `${q.name} (${formatQueryTypeBadge(q.query_type)}, w=${wStr})${disabledNote}: ${q.instructions || ""}`;
+      return `
+        <label
+          class="ranking-query-chip ${isSelected ? "is-selected" : ""} ${!q.enabled ? "is-disabled" : ""}"
+          for="${idPrefix}-${qid}"
+          title="${escapeGtkLabel(tooltip)}"
+        >
+          <input
+            type="checkbox"
+            id="${idPrefix}-${qid}"
+            class="checkbox-custom ranking-query-cb"
+            value="${qid}"
+            ${isSelected ? "checked" : ""}
+          />
+          <span class="chip-name">${escapeHtml(q.name)}</span>
+          <span class="chip-meta${wNum < 0 ? " penalty" : ""}">${escapeHtml(formatQueryTypeShort(q.query_type))} · ${escapeHtml(wStr)}</span>
+        </label>
+      `;
+    })
+    .join("");
+}
+
+function renderNewRankingQueriesGrid(defaultSelectEnabled = false) {
+  const grid = document.getElementById("new-ranking-queries-grid");
+  if (!grid) return;
+  let selectedSet;
+  if (defaultSelectEnabled) {
+    selectedSet = new Set(
+      state.queries.filter((q) => q.enabled).map((q) => Number(q.id))
+    );
+  } else {
+    selectedSet = new Set(
+      Array.from(grid.querySelectorAll(".ranking-query-cb:checked")).map((cb) =>
+        Number(cb.value)
+      )
+    );
+  }
+  grid.innerHTML = renderRankingQueryChips(selectedSet, "new-rk-q");
+}
+
+function renderRankingTabsAndPanel() {
+  const tabsList = document.getElementById("ranking-tabs-list");
+  const panel = document.getElementById("active-ranking-panel");
+  if (!tabsList) return;
+
+  const prevActiveEl = document.activeElement;
+  const focusWasInTabs = Boolean(prevActiveEl && tabsList.contains(prevActiveEl));
+  const focusInPanelId =
+    panel && prevActiveEl && panel.contains(prevActiveEl) && prevActiveEl.id
+      ? prevActiveEl.id
+      : null;
+  const prevRenameInput = document.getElementById("rename-ranking-input");
+  const prevRenameDraft =
+    prevRenameInput && panel && panel.contains(prevRenameInput)
+      ? {
+          rankingId: prevRenameInput.closest("#rename-ranking-inline-form")?.dataset?.id || null,
+          value: prevRenameInput.value,
+          selStart: prevRenameInput.selectionStart,
+          selEnd: prevRenameInput.selectionEnd,
+        }
+      : null;
+
+  const isRankedView = getCurrentNavTabId() === "tab-ranked";
+  const activeRanking = getActiveRanking();
+  const defRk = getEffectiveDefaultRanking();
+  const isDefaultActive = Boolean(activeRanking.is_default);
+  const activeTabKey = isDefaultActive ? "default" : String(activeRanking.id);
+  const validQueryIds = new Set(state.queries.map((q) => Number(q.id)));
+  const enabledCount = state.queries.filter((q) => q.enabled).length;
+  const activeEntriesCount = Number(state.counts.active_entries || 0);
+  const defSelectedCount = Array.isArray(defRk.query_ids)
+    ? defRk.query_ids.filter((id) => validQueryIds.has(Number(id))).length
+    : 0;
+  const defTabTitle = defRk.use_all_queries
+    ? `${defRk.name} (all ${enabledCount} enabled queries active)`
+    : `${defRk.name} (${defSelectedCount} of ${state.queries.length} queries in subset)`;
+
+  const defaultTabHtml = `
+    <button
+      type="button"
+      class="nav-tab ranking-tab ${isRankedView && isDefaultActive ? "active" : ""}"
+      ${isRankedView && isDefaultActive ? 'aria-current="page"' : ""}
+      data-tab="tab-ranked"
+      data-ranking-id="default"
+      title="${escapeGtkLabel(defTabTitle)}"
+    >
+      ${escapeHtml(defRk.name)} <span class="badge ${isRankedView && isDefaultActive ? "" : "badge-muted"}" id="nav-badge-active">${activeEntriesCount}</span>
+    </button>
+  `;
+
+  const customTabsHtml = state.rankings
+    .map((rk) => {
+      const isAct = !isDefaultActive && Number(activeRanking.id) === Number(rk.id);
+      const validSubsetCount = Array.isArray(rk.query_ids)
+        ? rk.query_ids.filter((id) => validQueryIds.has(Number(id))).length
+        : 0;
+      const tabTitle = `${rk.name} (${validSubsetCount} of ${state.queries.length} queries in subset)`;
+      return `
+        <button
+          type="button"
+          class="nav-tab ranking-tab ${isRankedView && isAct ? "active" : ""}"
+          ${isRankedView && isAct ? 'aria-current="page"' : ""}
+          data-tab="tab-ranked"
+          data-ranking-id="${rk.id}"
+          title="${escapeGtkLabel(tabTitle)}"
+        >
+          ${escapeHtml(rk.name)}
+        </button>
+      `;
+    })
+    .join("");
+
+  tabsList.innerHTML = defaultTabHtml + customTabsHtml;
+  if (focusWasInTabs) {
+    const escapedId =
+      typeof CSS !== "undefined" && typeof CSS.escape === "function"
+        ? CSS.escape(activeTabKey)
+        : activeTabKey;
+    const nextTabBtn = tabsList.querySelector(`.ranking-tab[data-ranking-id="${escapedId}"]`);
+    if (nextTabBtn) {
+      nextTabBtn.focus();
+      if (typeof nextTabBtn.scrollIntoView === "function") {
+        nextTabBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+    }
+  }
+
+  const newForm = document.getElementById("new-ranking-form");
+  if (newForm && !newForm.classList.contains("hidden")) {
+    renderNewRankingQueriesGrid(false);
+  }
+
+  if (!panel) return;
+  panel.classList.remove("hidden");
+
+  const selectedIds = Array.isArray(activeRanking.query_ids)
+    ? activeRanking.query_ids.map((id) => Number(id)).filter((id) => validQueryIds.has(id))
+    : [];
+  const selectedSet = new Set(selectedIds);
+  const isRenaming =
+    state.renamingRankingId !== null &&
+    String(state.renamingRankingId) === String(activeRanking.id);
+  const renameDraftVal =
+    isRenaming &&
+    prevRenameDraft &&
+    String(prevRenameDraft.rankingId) === String(activeRanking.id)
+      ? prevRenameDraft.value
+      : activeRanking.name;
+
+  const subtitleText = formatRankingSubtitleText(
+    activeRanking,
+    selectedSet.size,
+    state.queries.length
+  );
+  const canDeleteTab = state.rankings.length > 0;
+  const showResetDefault =
+    isDefaultActive &&
+    !canDeleteTab &&
+    (activeRanking.name !== "Default Ranking" || !activeRanking.use_all_queries);
+
+  const titleAreaHtml = isRenaming
+    ? `
+      <form id="rename-ranking-inline-form" class="ranking-rename-inline" data-id="${escapeHtml(String(activeRanking.id))}">
+        <label for="rename-ranking-input" class="visually-hidden">Ranking tab name</label>
+        <input
+          type="text"
+          id="rename-ranking-input"
+          class="input input-sm"
+          value="${escapeHtml(renameDraftVal)}"
+          required
+        />
+        <button type="submit" class="btn btn-xs btn-primary">Save</button>
+        <button type="button" class="btn btn-xs btn-ghost" id="btn-cancel-rename-ranking">Cancel</button>
+      </form>
+    `
+    : `
+      <div class="ranking-config-title-wrap">
+        <strong class="ranking-title-editable" title="Double-click or click Rename to edit ranking name">${escapeHtml(activeRanking.name)}</strong>
+        <span class="muted-label">${escapeHtml(subtitleText)}</span>
+      </div>
+    `;
+
+  panel.innerHTML = `
+    <div class="ranking-config-top">
+      ${titleAreaHtml}
+      <div class="ranking-quick-btns">
+        <button type="button" class="btn btn-xs btn-ghost" id="btn-active-ranking-select-all">Select all</button>
+        <button type="button" class="btn btn-xs btn-ghost" id="btn-active-ranking-select-none">Clear</button>
+        <button type="button" class="btn btn-xs btn-ghost" id="btn-toggle-ranking-subset">
+          ${state.rankingSubsetExpanded ? "Hide Queries ▲" : "Choose Queries ▼"}
+        </button>
+        ${!isRenaming ? `<button type="button" class="btn btn-xs btn-secondary" id="btn-start-rename-ranking">Rename</button>` : ""}
+        ${showResetDefault ? `<button type="button" class="btn btn-xs btn-outline" id="btn-reset-default-ranking" title="Restore name to Default Ranking and include all queries">Reset Default</button>` : ""}
+        ${canDeleteTab ? `<button type="button" class="btn btn-xs btn-danger" id="btn-delete-active-ranking">Delete Tab</button>` : ""}
+      </div>
+    </div>
+    ${
+      state.rankingSubsetExpanded
+        ? `<div class="ranking-queries-grid" id="active-ranking-queries-grid" style="margin-top: 0.65rem;">
+            ${renderRankingQueryChips(selectedSet, "active-rk-q")}
+          </div>`
+        : ""
+    }
+  `;
+
+  if (focusInPanelId) {
+    const restoredEl = document.getElementById(focusInPanelId);
+    if (restoredEl && panel.contains(restoredEl)) {
+      restoredEl.focus();
+      if (
+        restoredEl.id === "rename-ranking-input" &&
+        prevRenameDraft &&
+        typeof prevRenameDraft.selStart === "number" &&
+        typeof restoredEl.setSelectionRange === "function"
+      ) {
+        try {
+          restoredEl.setSelectionRange(prevRenameDraft.selStart, prevRenameDraft.selEnd);
+        } catch (_e) {
+          // Ignore selection errors
+        }
+      }
+    }
+  }
+}
+
+let activeEntriesReqSeq = 0;
+let archiveEntriesReqSeq = 0;
+let activeFeedStatsReqSeq = 0;
+const rankingMutationState = new Map();
+
+async function loadRankings() {
+  const prevDefault = state.defaultRanking ? { ...state.defaultRanking } : null;
+  const prevById = new Map(state.rankings.map((r) => [String(Number(r.id)), r]));
+  const data = await apiFetch("/api/rankings");
+
+  if (data && data.default_ranking && typeof data.default_ranking === "object") {
+    const defSlot = rankingMutationState.get("default");
+    if (defSlot && defSlot.inFlight && prevDefault) {
+      state.defaultRanking = {
+        ...data.default_ranking,
+        id: "default",
+        is_default: true,
+        use_all_queries: Boolean(prevDefault.use_all_queries),
+        query_ids: Array.isArray(prevDefault.query_ids) ? [...prevDefault.query_ids] : [],
+      };
+    } else {
+      state.defaultRanking = {
+        ...data.default_ranking,
+        id: "default",
+        is_default: true,
+      };
+    }
+  }
+
+  const fetched = Array.isArray(data.rankings) ? data.rankings : [];
+  state.rankings = fetched.map((r) => {
+    const rkKey = String(Number(r.id));
+    const slot = rankingMutationState.get(rkKey);
+    const localPrev = prevById.get(rkKey);
+    if (slot && slot.inFlight && localPrev && Array.isArray(localPrev.query_ids)) {
+      return { ...r, query_ids: [...localPrev.query_ids] };
+    }
+    return r;
+  });
+  state.counts.rankings = state.rankings.length;
+  getActiveRanking();
+  renderRankingTabsAndPanel();
+}
+
+function syncActiveRankingSubsetUIInPlace(rankingId) {
+  const isDefault = String(rankingId) === "default";
+  const rkKey = isDefault ? "default" : String(Number(rankingId));
+  const rk = isDefault
+    ? getEffectiveDefaultRanking()
+    : state.rankings.find((r) => Number(r.id) === Number(rankingId));
+  if (!rk) return;
+  const validQueryIds = new Set(state.queries.map((q) => Number(q.id)));
+  const selectedSet = new Set(
+    Array.isArray(rk.query_ids)
+      ? rk.query_ids.map((id) => Number(id)).filter((id) => validQueryIds.has(id))
+      : []
+  );
+
+  const tabBtnEl = document.querySelector(
+    `#ranking-tabs-list .ranking-tab[data-ranking-id="${rkKey}"]`
+  );
+  if (tabBtnEl) {
+    const enabledCount = state.queries.filter((q) => q.enabled).length;
+    const rawTitle =
+      isDefault && rk.use_all_queries
+        ? `${rk.name} (all ${enabledCount} enabled queries active)`
+        : `${rk.name} (${selectedSet.size} of ${state.queries.length} queries in subset)`;
+    tabBtnEl.title = rawTitle.replace(/\s*&\s*/g, " and ");
+  }
+
+  const currentActive = getActiveRanking();
+  const currentKey = currentActive.is_default ? "default" : String(Number(currentActive.id));
+  if (currentKey === rkKey) {
+    const subtitleEl = document.querySelector(
+      "#active-ranking-panel .ranking-config-title-wrap .muted-label"
+    );
+    if (subtitleEl) {
+      subtitleEl.textContent = formatRankingSubtitleText(
+        rk,
+        selectedSet.size,
+        state.queries.length
+      );
+    }
+    const grid = document.getElementById("active-ranking-queries-grid");
+    if (grid) {
+      grid.querySelectorAll(".ranking-query-cb").forEach((cb) => {
+        const isSel = selectedSet.has(Number(cb.value));
+        if (cb.checked !== isSel) {
+          cb.checked = isSel;
+        }
+        cb.closest(".ranking-query-chip")?.classList.toggle("is-selected", isSel);
+      });
+    }
+  }
+}
+
+function recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered = false } = {}) {
+  const activeRanking = getActiveRanking();
+  const isAllQueries = Boolean(activeRanking.is_default && activeRanking.use_all_queries);
+  const allowedSet = isAllQueries
+    ? null
+    : new Set((activeRanking.query_ids || []).map((id) => Number(id)));
+
+  const projected = state.allActiveEntries.map((raw) =>
+    projectEntryForRanking(raw, allowedSet)
+  );
+  projected.sort(compareProjectedEntries);
+  state.activeEntries = projected;
+
+  const search = (document.getElementById("active-search-input")?.value || "").trim();
+  const feedIdsParam = getJournalFilterQueryParam("active");
+  if (!search && feedIdsParam === null) {
+    activeFeedStatsReqSeq += 1;
+    state.feedStats.active = computeFeedStatsFromEntriesJS(projected);
+    const cfg = getJournalFilterConfig("active");
+    syncJournalFilterSummaryUI("active");
+    if (cfg.panel && !cfg.panel.classList.contains("hidden")) {
+      renderJournalFilterOptions("active");
+    }
+  } else if (refreshRemoteStatsIfFiltered) {
+    const reqSeq = ++activeFeedStatsReqSeq;
+    const params = new URLSearchParams({ status: "active" });
+    if (search) params.set("search", search);
+    if (feedIdsParam !== null) params.set("feed_ids", feedIdsParam);
+    if (isAllQueries) {
+      params.set("ranking_id", "all");
+    } else {
+      const qids = Array.isArray(activeRanking.query_ids) ? activeRanking.query_ids : [];
+      params.set("query_ids", qids.length > 0 ? qids.join(",") : "none");
+    }
+    apiFetch(`/api/entries?${params.toString()}`)
+      .then((res) => {
+        if (reqSeq !== activeFeedStatsReqSeq) return;
+        if (res && res.feed_stats) {
+          state.feedStats.active = res.feed_stats;
+          const cfg = getJournalFilterConfig("active");
+          syncJournalFilterSummaryUI("active");
+          if (cfg.panel && !cfg.panel.classList.contains("hidden")) {
+            renderJournalFilterOptions("active");
+          }
+        }
+      })
+      .catch(() => {});
+  }
+
+  const container = document.getElementById("active-entries-list");
+  if (!container) return;
+  if (state.activeEntries.length === 0) {
+    renderEntriesEmptyState("active");
+    return;
+  }
+  container.innerHTML = state.activeEntries.map((e) => renderEntryCard(e, false)).join("");
+}
+
+async function persistActiveRankingQueryIds(
+  rankingId,
+  nextQueryIds,
+  { useAllQueries = false } = {}
+) {
+  const isDefault = String(rankingId) === "default";
+  const rkKey = isDefault ? "default" : String(Number(rankingId));
+
+  if (isDefault) {
+    state.defaultRanking = {
+      ...state.defaultRanking,
+      id: "default",
+      is_default: true,
+      use_all_queries: Boolean(useAllQueries),
+      query_ids: [...nextQueryIds],
+    };
+  } else {
+    const rk = state.rankings.find((r) => Number(r.id) === Number(rankingId));
+    if (!rk) return;
+    rk.query_ids = [...nextQueryIds];
+  }
+
+  syncActiveRankingSubsetUIInPlace(rkKey);
+  if (isDefault && state.rankings.length === 0) {
+    renderRankingTabsAndPanel();
+  }
+  recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered: true });
+
+  let slot = rankingMutationState.get(rkKey);
+  if (!slot) {
+    slot = { seq: 0, inFlight: false };
+    rankingMutationState.set(rkKey, slot);
+  }
+  slot.seq += 1;
+  if (slot.inFlight) {
+    return;
+  }
+
+  slot.inFlight = true;
+  try {
+    while (true) {
+      const sentSeq = slot.seq;
+      if (isDefault) {
+        const curDef = state.defaultRanking;
+        const payloadUseAll = Boolean(curDef?.use_all_queries);
+        const payloadIds = Array.isArray(curDef?.query_ids) ? [...curDef.query_ids] : [];
+        const res = await apiFetch("/api/rankings/default", {
+          method: "PUT",
+          body: JSON.stringify({
+            query_ids: payloadIds,
+            use_all_queries: payloadUseAll,
+          }),
+        });
+        if (slot.seq === sentSeq) {
+          if (res && res.ranking) {
+            state.defaultRanking = {
+              ...res.ranking,
+              id: "default",
+              is_default: true,
+            };
+            syncActiveRankingSubsetUIInPlace("default");
+            if (state.rankings.length === 0) {
+              renderRankingTabsAndPanel();
+            }
+          }
+          break;
+        }
+      } else {
+        const numId = Number(rankingId);
+        const currentRk = state.rankings.find((r) => Number(r.id) === numId);
+        if (!currentRk) break;
+        const payloadIds = Array.isArray(currentRk.query_ids) ? [...currentRk.query_ids] : [];
+        const res = await apiFetch(`/api/rankings/${numId}`, {
+          method: "PUT",
+          body: JSON.stringify({ query_ids: payloadIds }),
+        });
+        if (slot.seq === sentSeq) {
+          if (res && res.ranking) {
+            const idx = state.rankings.findIndex((r) => Number(r.id) === numId);
+            if (idx !== -1 && Array.isArray(res.ranking.query_ids)) {
+              state.rankings[idx] = {
+                ...state.rankings[idx],
+                query_ids: res.ranking.query_ids,
+              };
+              syncActiveRankingSubsetUIInPlace(rkKey);
+            }
+          }
+          break;
+        }
+      }
+    }
+  } catch (err) {
+    if (!isDefault && !state.rankings.some((r) => Number(r.id) === Number(rankingId))) {
+      return;
+    }
+    showToast(err.message || "Failed to update ranking subset.", "error");
+    await loadRankings();
+    recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered: true });
+  } finally {
+    slot.inFlight = false;
+  }
+}
+
 // --- Ranked & Archived Entries Rendering ---
 
 function renderEntryCard(entry, isArchived = false) {
@@ -797,9 +1491,16 @@ function renderEntryCard(entry, isArchived = false) {
   let breakdownHtml = "";
 
   if (!entry.is_scored || scores.length === 0) {
+    const activeRk = !isArchived ? getActiveRanking() : null;
+    let emptyLabel = "Not yet evaluated";
+    if (activeRk && Array.isArray(activeRk.query_ids) && activeRk.query_ids.length === 0) {
+      emptyLabel = "No queries selected in this ranking tab — check queries above";
+    } else if (activeRk && Array.isArray(entry.all_query_scores) && entry.all_query_scores.length > 0) {
+      emptyLabel = "Not yet evaluated on the queries selected in this ranking tab";
+    }
     breakdownHtml = `
       <div class="query-pills-row">
-        <span class="query-score-pill"><em>Not yet evaluated by Jev</em></span>
+        <span class="query-score-pill"><em>${escapeHtml(emptyLabel)}</em></span>
       </div>
     `;
   } else {
@@ -823,7 +1524,25 @@ function renderEntryCard(entry, isArchived = false) {
         const snapInstr = (qs.query_snapshot && qs.query_snapshot.instructions) || "";
 
         let outcomeHtml = "";
-        if (qs.query_type === "noul") {
+        if (isTextQueryType(qs.query_type)) {
+          const isMatch = norm >= 0.5;
+          const detailSuffix = String(qs.raw_outcome_text || "")
+            .replace(/^Match\s*(?:—\s*)?/, "")
+            .trim();
+          outcomeHtml = `
+            <span class="verdict-pill ${isMatch ? "yes" : "no"}">${isMatch ? "Match" : "No"}</span>
+            <span class="outcome-detail">${
+              isMatch
+                ? `<strong>${escapeHtml(
+                    detailSuffix ||
+                      (qs.query_type === "text_author" ? "Author matched" : "Text matched")
+                  )}</strong>`
+                : `<span class="muted-label">${
+                    qs.query_type === "text_author" ? "Author not matched" : "No text match"
+                  }</span>`
+            }</span>
+          `;
+        } else if (qs.query_type === "noul") {
           const isYes = norm >= 0.5;
           const confVal =
             qs.confidence !== null && qs.confidence !== undefined
@@ -837,9 +1556,29 @@ function renderEntryCard(entry, isArchived = false) {
             </span>
           `;
         } else {
+          const rawText = String(qs.raw_outcome_text || "").trim();
+          const fracMatch = rawText.match(/^\s*([+-]?\d+(?:\.\d+)?)\s*\/\s*(\d+)\s*(.*)$/);
+          let scorePillText = "";
+          let restDetail = "";
+          if (fracMatch) {
+            const cleanScore = String(Number(Number(fracMatch[1]).toFixed(2)));
+            scorePillText = `Score: ${cleanScore}/${fracMatch[2]}`;
+            restDetail = fracMatch[3].trim();
+          } else {
+            const snapLevels = qs.query_snapshot?.criteria?.levels;
+            if (Array.isArray(snapLevels) && snapLevels.length >= 2) {
+              const k = snapLevels.length;
+              const estRaw = 1 + norm * (k - 1);
+              scorePillText = `Score: ${String(Number(estRaw.toFixed(2)))}/${k}`;
+              restDetail = rawText;
+            } else {
+              scorePillText = `Score: ${(norm * 100).toFixed(0)}%`;
+              restDetail = rawText;
+            }
+          }
           outcomeHtml = `
-            <span class="verdict-pill score">Score:</span>
-            <span class="outcome-detail">${escapeHtml(qs.raw_outcome_text || `${(norm * 100).toFixed(1)}%`)}</span>
+            <span class="verdict-pill score">${escapeHtml(scorePillText)}</span>
+            ${restDetail ? `<span class="outcome-detail">${escapeHtml(restDetail)}</span>` : ""}
           `;
         }
 
@@ -864,10 +1603,10 @@ function renderEntryCard(entry, isArchived = false) {
         <table class="jev-breakdown-table">
           <thead>
             <tr>
-              <th>Jev Query (at test time)</th>
-              <th>Raw Outcome &amp; Confidence</th>
-              <th>Weight</th>
-              <th>Weighted Value</th>
+              <th scope="col">Query</th>
+              <th scope="col">Outcome &amp; Confidence</th>
+              <th scope="col">Weight</th>
+              <th scope="col">Weighted Value</th>
             </tr>
           </thead>
           <tbody>
@@ -954,7 +1693,7 @@ function renderEntryCard(entry, isArchived = false) {
       <div class="entry-actions">
         ${actionBtn}
         <button type="button" class="btn btn-xs btn-ghost btn-send-to-tester" data-id="${entry.id}" data-archived="${isArchived ? "1" : "0"}">
-          🔬 Test in Jev
+          🔬 Test Query
         </button>
       </div>
     </article>
@@ -1276,14 +2015,14 @@ function renderEntriesEmptyState(scope) {
     container.innerHTML = `
       <div class="empty-state">
         <h3>Archive is Empty</h3>
-        <p>Papers you archive from the Ranked Feed appear here and are permanently remembered so they won't be re-scored on future updates.</p>
+        <p>Papers you archive from your rankings appear here and are permanently remembered so they won't be re-scored on future updates.</p>
       </div>
     `;
   } else {
     container.innerHTML = `
       <div class="empty-state">
         <h3>No Active RSS Entries</h3>
-        <p>Click <strong>"↻ Update Feeds (New Entries Only)"</strong> above to fetch your scientific journal feeds and rank new papers with Jev.</p>
+        <p>Click <strong>"↻ Update Feeds (New Entries Only)"</strong> above to fetch your scientific journal feeds and rank new papers with your decision model.</p>
       </div>
     `;
   }
@@ -1333,16 +2072,40 @@ function adjustLocalFeedStatsForEntries(entries, fromScope) {
 }
 
 async function loadActiveEntries() {
+  const reqSeq = ++activeEntriesReqSeq;
   const search = document.getElementById("active-search-input").value.trim();
   const feedIdsParam = getJournalFilterQueryParam("active");
+  const activeRanking = getActiveRanking();
+  const startedIsAll = Boolean(activeRanking.is_default && activeRanking.use_all_queries);
+  const startedRankingSig = startedIsAll
+    ? "default:all"
+    : `${activeRanking.id}:${(activeRanking.query_ids || []).join(",")}`;
   const params = new URLSearchParams({ status: "active" });
   if (search) params.set("search", search);
   if (feedIdsParam !== null) params.set("feed_ids", feedIdsParam);
+  params.set("ranking_id", String(activeRanking.id));
 
   const data = await apiFetch(`/api/entries?${params.toString()}`);
+  if (reqSeq !== activeEntriesReqSeq) return;
+
   state.dirtyTabs.ranked = false;
-  state.activeEntries = data.entries || [];
-  if (data.feed_stats) {
+  state.allActiveEntries = (data.entries || []).map((e) => ({
+    ...e,
+    all_query_scores: Array.isArray(e.all_query_scores)
+      ? e.all_query_scores
+      : Array.isArray(e.query_scores)
+        ? e.query_scores
+        : [],
+  }));
+
+  const currentRanking = getActiveRanking();
+  const currentIsAll = Boolean(currentRanking.is_default && currentRanking.use_all_queries);
+  const currentRankingSig = currentIsAll
+    ? "default:all"
+    : `${currentRanking.id}:${(currentRanking.query_ids || []).join(",")}`;
+  const rankingChangedWhileLoading = startedRankingSig !== currentRankingSig;
+
+  if (data.feed_stats && !rankingChangedWhileLoading) {
     state.feedStats.active = data.feed_stats;
     const cfg = getJournalFilterConfig("active");
     syncJournalFilterSummaryUI("active");
@@ -1355,15 +2118,13 @@ async function loadActiveEntries() {
     updateAppVersionAndBackupsUI(data.app_version, data.upgrade_report);
   }
 
-  const container = document.getElementById("active-entries-list");
-  if (state.activeEntries.length === 0) {
-    renderEntriesEmptyState("active");
-    return;
-  }
-  container.innerHTML = state.activeEntries.map((e) => renderEntryCard(e, false)).join("");
+  recalculateAndRenderActiveRanking({
+    refreshRemoteStatsIfFiltered: rankingChangedWhileLoading,
+  });
 }
 
 async function loadArchivedEntries() {
+  const reqSeq = ++archiveEntriesReqSeq;
   const search = document.getElementById("archive-search-input").value.trim();
   const feedIdsParam = getJournalFilterQueryParam("archive");
   const params = new URLSearchParams({ status: "archived" });
@@ -1371,6 +2132,8 @@ async function loadArchivedEntries() {
   if (feedIdsParam !== null) params.set("feed_ids", feedIdsParam);
 
   const data = await apiFetch(`/api/entries?${params.toString()}`);
+  if (reqSeq !== archiveEntriesReqSeq) return;
+
   state.dirtyTabs.archive = false;
   state.archivedEntries = data.entries || [];
   if (data.feed_stats) {
@@ -1446,7 +2209,7 @@ function renderFeedPreviewHtml(previewData) {
             data-journal="${escapeHtml(item.journal_title || previewData.feed_title || "")}"
             data-authors="${escapeHtml(item.authors || "")}"
           >
-            🔬 Test in Jev
+            🔬 Test Query
           </button>
         </div>
       `;
@@ -1563,22 +2326,25 @@ async function loadFeeds() {
   renderFeedsList();
 }
 
-// --- Expandable Jev Queries List + Weights + Tester ---
+// --- Expandable Text & Jev Queries List + Weights + Tester ---
 
 function populateTesterQueriesDropdown() {
   const sel = document.getElementById("tester-query-select");
+  if (!sel) return;
   const prevVal = sel.value;
   if (state.queries.length === 0) {
-    sel.innerHTML = `<option value="">No Jev queries configured</option>`;
+    sel.innerHTML = `<option value="">No queries configured</option>`;
     return;
   }
   sel.innerHTML = state.queries
     .map(
       (q) =>
-        `<option value="${q.id}">${escapeGtkLabel(q.name)} [${q.query_type === "noul" ? "Yes/No" : "Score"} · w=${q.weight}]</option>`
+        `<option value="${q.id}">${escapeGtkLabel(q.name)} [${escapeGtkLabel(formatQueryTypeShort(q.query_type))} · w=${q.weight}]</option>`
     )
     .join("");
-  if (prevVal) sel.value = prevVal;
+  if (prevVal && Array.from(sel.options).some((opt) => opt.value === prevVal)) {
+    sel.value = prevVal;
+  }
 }
 
 function renderScoreLevelsInputs(
@@ -1603,11 +2369,12 @@ function renderScoreLevelsInputs(
 
 function renderQueriesList() {
   const container = document.getElementById("queries-expandable-list");
+  if (!container) return;
   if (state.queries.length === 0) {
     container.innerHTML = `
       <div class="empty-state">
-        <h3>No Jev Queries Configured</h3>
-        <p>Click <strong>"+ Add Jev Query"</strong> to create Yes/No (<code>noul</code>) or Rubric Score (<code>score</code>) queries with custom weights.</p>
+        <h3>No Queries Configured</h3>
+        <p>Click <strong>"+ Add Text Query"</strong> for instant local Author or Title/Abstract rules, or <strong>"+ Add Decision Query"</strong> for AI probability rubrics.</p>
       </div>
     `;
     return;
@@ -1615,51 +2382,74 @@ function renderQueriesList() {
 
   container.innerHTML = state.queries
     .map((q) => {
+      const isText = isTextQueryType(q.query_type);
+      const isAuthorText = q.query_type === "text_author";
       const isScore = q.query_type === "score";
-      const trueDesc = !isScore && q.criteria ? q.criteria.true || "" : "";
-      const falseDesc = !isScore && q.criteria ? q.criteria.false || "" : "";
+      const trueDesc = !isText && !isScore && q.criteria ? q.criteria.true || "" : "";
+      const falseDesc = !isText && !isScore && q.criteria ? q.criteria.false || "" : "";
       const hasSavedScoreLevels = isScore && Array.isArray(q.criteria) && q.criteria.length >= 2;
       const scoreLevels = hasSavedScoreLevels
         ? q.criteria
         : ["e.g. Not relevant", "e.g. Moderately relevant", "e.g. Highly relevant"];
 
-      return `
-        <details class="expandable-item" data-query-id="${q.id}">
-          <summary>
-            <div class="summary-left">
-              <span class="expand-chevron" aria-hidden="true">▶</span>
-              <input
-                type="checkbox"
-                class="query-enable-toggle stop-summary-toggle"
-                data-id="${q.id}"
-                ${q.enabled ? "checked" : ""}
-                title="Include this query in weighted sum ranking"
-              />
-              <strong>${escapeHtml(q.name)}</strong>
-              <span class="type-badge ${q.query_type}">
-                ${q.query_type === "noul" ? "Yes/No (noul)" : "Score (rubric)"}
-              </span>
-            </div>
+      const editBodyHtml = isText
+        ? `
+            <form class="edit-query-form" data-id="${q.id}" data-is-text="1">
+              <div class="form-grid-3">
+                <div class="field">
+                  <label>Query Name</label>
+                  <input type="text" name="name" class="input" value="${escapeHtml(q.name)}" required />
+                </div>
+                <div class="field">
+                  <label>Target (Either / Or)</label>
+                  <select name="query_type" class="select edit-text-target-select">
+                    <option value="text_title_abstract" ${!isAuthorText ? "selected" : ""}>Title / Abstract Only</option>
+                    <option value="text_author" ${isAuthorText ? "selected" : ""}>Author List Only</option>
+                  </select>
+                </div>
+                <div class="field">
+                  <label>Weight (w)</label>
+                  <input type="number" name="weight" class="input" value="${q.weight}" step="0.1" required />
+                </div>
+              </div>
 
-            <div class="summary-right">
-              <label class="weight-inline-box stop-summary-toggle ${Number(q.weight) < 0 ? "penalty" : ""}" title="Weight in weighted sum (negative weights subtract from paper ranking)">
-                <span>${Number(q.weight) < 0 ? "Penalty w:" : "Weight:"}</span>
+              <div class="field">
+                <div class="label-with-help">
+                  <label class="edit-text-expr-label">${isAuthorText ? "Author Search Expression" : "Title / Abstract Search Expression"}</label>
+                  <button
+                    type="button"
+                    class="btn-help-circle open-text-query-help"
+                    title="Text query syntax and examples"
+                    aria-label="Show text query syntax and examples"
+                  >?</button>
+                </div>
                 <input
-                  type="number"
-                  class="weight-inline-input query-quick-weight stop-summary-toggle"
-                  data-id="${q.id}"
-                  value="${q.weight}"
-                  step="0.1"
+                  type="text"
+                  name="instructions"
+                  class="input font-mono-input edit-text-expr-input"
+                  value="${escapeHtml(q.instructions)}"
+                  autocorrect="off"
+                  autocapitalize="none"
+                  spellcheck="false"
+                  required
                 />
-              </label>
-              <button type="button" class="btn btn-xs btn-secondary btn-select-query-in-tester" data-id="${q.id}">
-                🔬 Test
-              </button>
-            </div>
-          </summary>
+                <small class="field-help edit-text-expr-hint">
+                  ${
+                    isAuthorText
+                      ? 'Matches individual authors across formats (<code>J Doe</code>, <code>Jane Doe</code>, <code>Doe</code>, <code>Müller</code> = <code>Muller</code>) with <code>AND</code> / <code>OR</code> / <code>NOT</code>.'
+                      : 'Case- &amp; accent-invariant. Supports word wildcards (<code>neur*</code>), exact <code>"phrases"</code>, <code>AND</code>, <code>OR</code>, <code>NOT</code>, and <code>(...)</code>.'
+                  }
+                </small>
+              </div>
 
-          <div class="expandable-body">
-            <form class="edit-query-form" data-id="${q.id}">
+              <div class="form-actions">
+                <button type="submit" class="btn btn-sm btn-primary">Save &amp; Re-Score Papers</button>
+                <button type="button" class="btn btn-sm btn-danger btn-delete-query" data-id="${q.id}">Delete Query</button>
+              </div>
+            </form>
+          `
+        : `
+            <form class="edit-query-form" data-id="${q.id}" data-is-text="0">
               <div class="form-grid-3">
                 <div class="field">
                   <label>Query Name</label>
@@ -1679,7 +2469,15 @@ function renderQueriesList() {
               </div>
 
               <div class="field">
-                <label>Instructions / Question for Jev</label>
+                <div class="label-with-help">
+                  <label>Instructions / Question for Decision Model</label>
+                  <button
+                    type="button"
+                    class="btn-help-circle open-jev-query-help"
+                    title="Suggestions and best practices for Decision Model prompts"
+                    aria-label="Suggestions and best practices for Decision Model prompts"
+                  >?</button>
+                </div>
                 <textarea name="instructions" class="textarea" rows="2" required>${escapeHtml(q.instructions)}</textarea>
               </div>
 
@@ -1712,6 +2510,45 @@ function renderQueriesList() {
                 <button type="button" class="btn btn-sm btn-danger btn-delete-query" data-id="${q.id}">Delete Query</button>
               </div>
             </form>
+          `;
+
+      return `
+        <details class="expandable-item" data-query-id="${q.id}">
+          <summary>
+            <div class="summary-left">
+              <span class="expand-chevron" aria-hidden="true">▶</span>
+              <input
+                type="checkbox"
+                class="query-enable-toggle stop-summary-toggle"
+                data-id="${q.id}"
+                ${q.enabled ? "checked" : ""}
+                title="Include this query in weighted sum ranking"
+              />
+              <strong>${escapeHtml(q.name)}</strong>
+              <span class="type-badge ${escapeHtml(q.query_type)}">
+                ${escapeHtml(formatQueryTypeBadge(q.query_type))}
+              </span>
+            </div>
+
+            <div class="summary-right">
+              <label class="weight-inline-box stop-summary-toggle ${Number(q.weight) < 0 ? "penalty" : ""}" title="Weight in weighted sum (negative weights subtract from paper ranking)">
+                <span>${Number(q.weight) < 0 ? "Penalty w:" : "Weight:"}</span>
+                <input
+                  type="number"
+                  class="weight-inline-input query-quick-weight stop-summary-toggle"
+                  data-id="${q.id}"
+                  value="${q.weight}"
+                  step="0.1"
+                />
+              </label>
+              <button type="button" class="btn btn-xs btn-secondary btn-select-query-in-tester" data-id="${q.id}">
+                🔬 Test
+              </button>
+            </div>
+          </summary>
+
+          <div class="expandable-body">
+            ${editBodyHtml}
           </div>
         </details>
       `;
@@ -1725,9 +2562,10 @@ async function loadQueries() {
   state.queries = data.queries || [];
   populateTesterQueriesDropdown();
   renderQueriesList();
+  renderRankingTabsAndPanel();
 }
 
-// --- Interactive Single-Query Jev Tester ---
+// --- Interactive Single-Query Tester (Text & Jev) ---
 
 async function loadEntriesForTesterFeed() {
   const feedId = document.getElementById("tester-feed-select").value;
@@ -1767,6 +2605,8 @@ function selectTesterEntryByIndex(idx) {
   const entry = state.testerEntries[Number(idx)];
   if (!entry) return;
   document.getElementById("tester-entry-title").value = entry.title || "";
+  const authorsInp = document.getElementById("tester-entry-authors");
+  if (authorsInp) authorsInp.value = entry.authors || "";
   document.getElementById("tester-entry-summary").value = entry.summary || "";
 }
 
@@ -1776,10 +2616,37 @@ function renderTesterResult(res) {
 
   const normPct = (Number(res.normalized_score) * 100).toFixed(1);
   const raw = res.raw_response || {};
+  const isText = isTextQueryType(res.query_type);
   let barsHtml = "";
 
-  if (res.query_type === "noul") {
-    const yesProb = Number(raw.noul || res.normalized_score || 0) * 100;
+  if (isText) {
+    const isMatch = Number(res.normalized_score || 0) >= 0.5;
+    const matchedList =
+      res.query_type === "text_author"
+        ? Array.isArray(raw.matched_authors)
+          ? raw.matched_authors
+          : []
+        : Array.isArray(raw.matched_terms)
+          ? raw.matched_terms
+          : [];
+    barsHtml = `
+      <div class="prob-bar-row">
+        <div class="prob-bar-label">
+          <span>${res.query_type === "text_author" ? "Author Match" : "Title / Abstract Match"}</span>
+          <strong>${isMatch ? "MATCH (100%)" : "NO MATCH (0%)"}</strong>
+        </div>
+        <div class="prob-bar-track">
+          <div class="prob-bar-fill" style="width:${isMatch ? 100 : 0}%"></div>
+        </div>
+      </div>
+      ${
+        matchedList.length > 0
+          ? `<div class="muted-label" style="margin-top:0.4rem;">Matched: <code>${escapeHtml(matchedList.join(", "))}</code></div>`
+          : ""
+      }
+    `;
+  } else if (res.query_type === "noul") {
+    const yesProb = Number(raw.noul ?? res.normalized_score ?? 0) * 100;
     const noProb = Math.max(0, 100 - yesProb);
     barsHtml = `
       <div class="prob-bar-row">
@@ -1811,23 +2678,28 @@ function renderTesterResult(res) {
 
   box.innerHTML = `
     <div class="split-header-sm">
-      <strong>Jev Result: ${escapeHtml(res.query_name)}</strong>
-      <span class="badge">${escapeHtml(res.display_value)}</span>
+      <strong>${isText ? "Text Query Result" : "Decision Result"}: ${escapeHtml(res.query_name)}</strong>
+      <span class="badge">${escapeHtml(res.display_value || "")}</span>
     </div>
     <div class="muted-label" style="margin-bottom:0.5rem">
-      Model: <code>${escapeHtml(res.model || state.settings.jev_model || "")}</code>
-      ${res.api_url ? ` · Endpoint: <code>${escapeHtml(res.api_url)}</code>` : ""}
+      ${
+        isText
+          ? `Engine: <code>Local Deterministic Matcher (0 API calls)</code>`
+          : `Model: <code>${escapeHtml(res.model || state.settings.jev_model || "")}</code>${
+              res.api_url ? ` · Endpoint: <code>${escapeHtml(res.api_url)}</code>` : ""
+            }`
+      }
     </div>
     <div class="muted-label" style="margin-bottom:0.5rem">
       Normalized Score: <strong>${Number(res.normalized_score).toFixed(4)} (${normPct}%)</strong> ·
       Weight: <code>${res.weight}</code> ·
       Weighted Contribution: <strong>${Number(res.weighted_contribution).toFixed(4)}</strong>
-      ${raw.confidence !== undefined && raw.confidence !== null ? ` · Confidence: <strong>${(Number(raw.confidence) * 100).toFixed(1)}%</strong>` : ""}
+      ${!isText && raw.confidence !== undefined && raw.confidence !== null ? ` · Confidence: <strong>${(Number(raw.confidence) * 100).toFixed(1)}%</strong>` : ""}
     </div>
     ${barsHtml}
     <details style="margin-top:0.75rem">
-      <summary style="font-size:0.78rem;cursor:pointer;color:var(--text-muted)">Inspect Raw Jev JSON Payload &amp; Response</summary>
-      <pre role="region" aria-label="Raw Jev JSON Payload and Response" tabindex="0" style="font-size:0.74rem;overflow-x:auto;background:var(--surface);padding:0.6rem;border-radius:4px;border:1px solid var(--border)"><code>${escapeHtml(
+      <summary style="font-size:0.78rem;cursor:pointer;color:var(--text-muted)">Inspect Raw Evaluation Details</summary>
+      <pre role="region" aria-label="Raw Query Evaluation Details" tabindex="0" style="font-size:0.74rem;overflow-x:auto;background:var(--surface);padding:0.6rem;border-radius:4px;border:1px solid var(--border)"><code>${escapeHtml(
         JSON.stringify({ response: res.raw_response, request: res.request_preview }, null, 2)
       )}</code></pre>
     </details>
@@ -1836,21 +2708,31 @@ function renderTesterResult(res) {
 
 async function runSingleJevTest() {
   const title = document.getElementById("tester-entry-title").value.trim();
+  const authors = (document.getElementById("tester-entry-authors")?.value || "").trim();
   const summary = document.getElementById("tester-entry-summary").value.trim();
   const queryId = document.getElementById("tester-query-select").value;
 
-  if (!title) {
-    showToast("Please pick an RSS entry (or enter a title) to test.", "error");
+  if (!queryId) {
+    showToast("Please select a query to test.", "error");
     return;
   }
-  if (!queryId) {
-    showToast("Please select a Jev query to test.", "error");
+
+  const selectedQuery = state.queries.find((q) => Number(q.id) === Number(queryId));
+  const isText = selectedQuery && isTextQueryType(selectedQuery.query_type);
+
+  if (selectedQuery && selectedQuery.query_type === "text_author") {
+    if (!authors && !title && !summary) {
+      showToast("Please pick an RSS entry or enter author names to test.", "error");
+      return;
+    }
+  } else if (!title && !summary) {
+    showToast("Please pick an RSS entry (or enter a title/abstract) to test.", "error");
     return;
   }
 
   const btn = document.getElementById("btn-run-jev-test");
   btn.disabled = true;
-  btn.textContent = "⏳ Querying OpenRouter Jev...";
+  btn.textContent = isText ? "⏳ Evaluating Local Text Query..." : "⏳ Querying Decision Model...";
 
   try {
     const selectedIdx = document.getElementById("tester-entry-select").value;
@@ -1862,7 +2744,7 @@ async function runSingleJevTest() {
         entry: {
           journal_title: entryMeta.journal_title || "",
           title,
-          authors: entryMeta.authors || "",
+          authors,
           published_at: entryMeta.published_at || "",
           summary,
           link: entryMeta.link || "",
@@ -1870,15 +2752,15 @@ async function runSingleJevTest() {
       }),
     });
     renderTesterResult(res);
-    showToast("Jev query evaluated!", "success");
+    showToast(isText ? "Text query evaluated locally!" : "Decision query evaluated!", "success");
   } catch (err) {
     showToast(err.message, "error");
-    if (err.message.toLowerCase().includes("locked")) {
+    if (!isText && err.message.toLowerCase().includes("locked")) {
       openAuthModal(false);
     }
   } finally {
     btn.disabled = false;
-    btn.textContent = "▶ Run Individual Jev Query";
+    btn.textContent = "▶ Run Individual Query";
   }
 }
 
@@ -2025,15 +2907,17 @@ async function openExportTomlDialog() {
   try {
     const data = await apiFetch("/api/config/export");
     state.exportTomlText = data.toml || "";
-    state.exportSuggestedFilename = data.suggested_filename || "smart_rss_config.toml";
+    state.exportSuggestedFilename = data.suggested_filename || "rss_ranking_config.toml";
 
     const summaryEl = document.getElementById("export-toml-summary");
     if (summaryEl) {
-      summaryEl.textContent = `Prepared ${data.feeds_count} RSS feed(s) (with categories & tags) and ${data.rules_count} Jev filter rule(s). API keys are never included.`;
+      const rkCount = Number(data.rankings_count || 0);
+      const rkNote = rkCount > 0 ? `, and ${rkCount} custom ranking tab(s)` : "";
+      summaryEl.textContent = `Prepared ${data.feeds_count} RSS feed(s), ${data.rules_count} query rule(s)${rkNote}. API keys are never included.`;
     }
     const pathInp = document.getElementById("export-toml-path-input");
     if (pathInp) {
-      pathInp.value = data.default_export_path || `${state.workspace.data_dir}/smart_rss_config.toml`;
+      pathInp.value = data.default_export_path || `${state.workspace.data_dir}/rss_ranking_config.toml`;
     }
     const codeEl = document.getElementById("export-toml-preview-code");
     if (codeEl) {
@@ -2050,7 +2934,7 @@ async function openExportTomlDialog() {
 
 async function downloadExportTomlViaBrowser() {
   const text = state.exportTomlText || "";
-  const filename = state.exportSuggestedFilename || "smart_rss_config.toml";
+  const filename = state.exportSuggestedFilename || "rss_ranking_config.toml";
   if (!text) return;
 
   if (typeof window.showSaveFilePicker === "function") {
@@ -2112,17 +2996,37 @@ function renderRuleComparisonHtml(ruleObj) {
         ? ruleObj.criteria
         : [];
     critHtml = `<div><strong>Levels (${lvls.length}):</strong> ${escapeHtml(lvls.join(" → "))}</div>`;
-  } else {
+  } else if (!isTextQueryType(qtype)) {
     const t = ruleObj.true_description || (ruleObj.criteria && ruleObj.criteria.true) || "";
     const f = ruleObj.false_description || (ruleObj.criteria && ruleObj.criteria.false) || "";
     if (t) critHtml += `<div><strong>True:</strong> ${escapeHtml(t)}</div>`;
     if (f) critHtml += `<div><strong>False:</strong> ${escapeHtml(f)}</div>`;
   }
   return `
-    <div><strong>Type:</strong> ${qtype === "noul" ? "Yes/No (noul)" : "Rubric (score)"}</div>
+    <div><strong>Type:</strong> ${escapeHtml(formatQueryTypeBadge(qtype))}</div>
     <div><strong>Weight:</strong> <code>${weight > 0 ? "+" : ""}${weight}</code> · <strong>${escapeHtml(enabledText)}</strong></div>
-    <div><strong>Instructions:</strong> ${escapeHtml(ruleObj.instructions || "")}</div>
+    <div><strong>${isTextQueryType(qtype) ? "Expression:" : "Instructions:"}</strong> <code>${escapeHtml(ruleObj.instructions || "")}</code></div>
     ${critHtml}
+  `;
+}
+
+function renderRankingComparisonHtml(rkObj) {
+  const isAll = Boolean(rkObj.all_rules || rkObj.use_all_queries);
+  const isDef = Boolean(rkObj.default || rkObj.is_default);
+  let rules = Array.isArray(rkObj.rules) ? rkObj.rules : null;
+  if (!rules && Array.isArray(rkObj.query_ids)) {
+    const qMap = new Map(state.queries.map((q) => [Number(q.id), q.name]));
+    rules = rkObj.query_ids.map((id) => qMap.get(Number(id))).filter(Boolean);
+  }
+  const safeRules = rules || [];
+  const rulesText = isAll
+    ? "All queries (auto-includes new queries)"
+    : safeRules.length > 0
+      ? escapeHtml(safeRules.join(", "))
+      : "(empty subset)";
+  return `
+    <div><strong>Name:</strong> ${escapeHtml(rkObj.name || "")}${isDef ? " <em>(Primary Ranking)</em>" : ""}</div>
+    <div><strong>Included Queries${isAll ? "" : ` (${safeRules.length})`}:</strong> ${rulesText}</div>
   `;
 }
 
@@ -2132,10 +3036,12 @@ function renderCurrentImportConflict() {
 
   const item = flow.conflicts[flow.index];
   const total = flow.conflicts.length;
+  const newRkCount = Array.isArray(flow.preview.new_rankings) ? flow.preview.new_rankings.length : 0;
+  const rkOverview = newRkCount > 0 ? `, ${newRkCount} new ranking tab(s)` : "";
 
   document.getElementById("conflict-progress-badge").textContent = `Conflict ${flow.index + 1} of ${total}`;
   document.getElementById("conflict-overview-text").textContent =
-    `TOML contains ${flow.preview.new_feeds.length} new feed(s), ${flow.preview.new_rules.length} new filter rule(s), and ${total} existing item(s) that already exist in SmartRSSReader.`;
+    `TOML contains ${flow.preview.new_feeds.length} new feed(s), ${flow.preview.new_rules.length} new query rule(s)${rkOverview}, and ${total} existing item(s) that already exist in RSS-DecisionRanking4Science.`;
 
   const typeBadge = document.getElementById("conflict-item-type-badge");
   const nameEl = document.getElementById("conflict-item-name");
@@ -2148,9 +3054,15 @@ function renderCurrentImportConflict() {
     nameEl.textContent = `${item.incoming.name} (${item.incoming.url})`;
     existingEl.innerHTML = renderFeedComparisonHtml(item.existing, false);
     incomingEl.innerHTML = renderFeedComparisonHtml(item.incoming, true);
+  } else if (item.kind === "ranking") {
+    typeBadge.className = "type-badge text_title_abstract";
+    typeBadge.textContent = "Ranking Tab";
+    nameEl.textContent = item.incoming.name;
+    existingEl.innerHTML = renderRankingComparisonHtml(item.existing);
+    incomingEl.innerHTML = renderRankingComparisonHtml(item.incoming);
   } else {
     typeBadge.className = "type-badge score";
-    typeBadge.textContent = "Filter Rule";
+    typeBadge.textContent = "Query Rule";
     nameEl.textContent = item.incoming.name;
     existingEl.innerHTML = renderRuleComparisonHtml(item.existing);
     incomingEl.innerHTML = renderRuleComparisonHtml(item.incoming);
@@ -2177,12 +3089,18 @@ async function finishTomlImportFlow(overrideAll = false) {
         override_all: overrideAll,
         override_feed_urls: Array.from(flow.overrideFeedUrls),
         override_rule_names: Array.from(flow.overrideRuleNames),
+        override_ranking_names: Array.from(flow.overrideRankingNames || []),
       }),
     });
     updateCountsUI(res.counts);
-    await Promise.all([loadFeeds(), loadQueries(), loadActiveEntries(), loadSettings()]);
+    await Promise.all([loadFeeds(), loadQueries(), loadRankings(), loadSettings()]);
+    await loadActiveEntries();
+    const rkPart =
+      Number(res.rankings_added || 0) + Number(res.rankings_overridden || 0) > 0
+        ? ` · +${res.rankings_added || 0} rankings (${res.rankings_overridden || 0} overridden)`
+        : "";
     showToast(
-      `TOML imported: +${res.feeds_added} feeds (${res.feeds_overridden} overridden, ${res.feeds_skipped} kept) · +${res.rules_added} rules (${res.rules_overridden} overridden, ${res.rules_skipped} kept).`,
+      `TOML imported: +${res.feeds_added} feeds (${res.feeds_overridden} overridden, ${res.feeds_skipped} kept) · +${res.rules_added} rules (${res.rules_overridden} overridden, ${res.rules_skipped} kept)${rkPart}.`,
       "success"
     );
   } catch (err) {
@@ -2212,6 +3130,7 @@ async function startTomlImportFlow(tomlText) {
     const conflicts = [
       ...(preview.conflicting_feeds || []).map((c) => ({ kind: "feed", ...c })),
       ...(preview.conflicting_rules || []).map((c) => ({ kind: "rule", ...c })),
+      ...(preview.conflicting_rankings || []).map((c) => ({ kind: "ranking", ...c })),
     ];
 
     state.importFlow = {
@@ -2221,6 +3140,7 @@ async function startTomlImportFlow(tomlText) {
       index: 0,
       overrideFeedUrls: new Set(),
       overrideRuleNames: new Set(),
+      overrideRankingNames: new Set(),
     };
 
     if (conflicts.length === 0) {
@@ -2259,7 +3179,7 @@ function initThemeToggle() {
     const current = document.documentElement.getAttribute("data-theme") || "dark";
     const next = current === "dark" ? "light" : "dark";
     try {
-      localStorage.setItem("smart_rss_theme", next);
+      localStorage.setItem("rss_dr4s_theme", next);
     } catch (_e) {
       // Ignore storage errors
     }
@@ -2267,7 +3187,7 @@ function initThemeToggle() {
   });
 
   window.addEventListener("storage", (e) => {
-    if (e.key === "smart_rss_theme" && e.newValue) {
+    if (e.key === "rss_dr4s_theme" && e.newValue) {
       applyTheme(e.newValue);
     }
   });
@@ -2512,18 +3432,19 @@ function initTauriLiveSync() {
       const archiveTabActive = document
         .getElementById("tab-archive")
         ?.classList.contains("active");
-      const tasks = [
+      await Promise.all([
         loadSettings(),
         loadFeeds(),
         loadQueries(),
-        loadActiveEntries(),
-      ];
+        loadRankings(),
+      ]);
+      const entryTasks = [loadActiveEntries()];
       if (archiveTabActive) {
-        tasks.push(loadArchivedEntries());
+        entryTasks.push(loadArchivedEntries());
       } else {
         state.dirtyTabs.archive = true;
       }
-      await Promise.all(tasks);
+      await Promise.all(entryTasks);
       showToast("Live-synced updates from AI Agent / SQLite!", "info");
     });
   }
@@ -2576,18 +3497,38 @@ function initEventListeners() {
     }
   });
 
-  // Navigation tabs
-  document.querySelectorAll(".nav-tab").forEach((btn) => {
-    btn.addEventListener("click", () => {
+  // Primary navigation bar (delegated for static tabs + dynamic ranking tabs)
+  const mainNav = document.querySelector(".main-nav");
+  if (mainNav) {
+    mainNav.addEventListener("click", (e) => {
+      const btn = e.target.closest(".nav-tab");
+      if (!btn) return;
       closeAllJournalDropdowns();
+
+      if (btn.classList.contains("ranking-tab")) {
+        const nextId = btn.dataset.rankingId || "default";
+        const wasRankedPanel = getCurrentNavTabId() === "tab-ranked";
+        const rankingChanged = String(state.activeRankingId) !== String(nextId);
+        state.activeRankingId = nextId;
+        state.renamingRankingId = null;
+        switchTab("tab-ranked");
+        renderRankingTabsAndPanel();
+        if (state.dirtyTabs.ranked) {
+          loadActiveEntries();
+        } else if (rankingChanged || !wasRankedPanel) {
+          recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered: rankingChanged });
+        }
+        return;
+      }
+
       const target = btn.dataset.tab;
+      if (!target) return;
       switchTab(target);
-      if (target === "tab-ranked" && state.dirtyTabs.ranked) loadActiveEntries();
       if (target === "tab-archive" && state.dirtyTabs.archive) loadArchivedEntries();
       if (target === "tab-feeds" && state.dirtyTabs.feeds) loadFeeds();
       if (target === "tab-queries" && state.dirtyTabs.queries) loadQueries();
     });
-  });
+  }
 
   // Feed Update Locked Modal Controls
   const feedUpdateDialog = document.getElementById("feed-update-dialog");
@@ -2702,8 +3643,10 @@ function initEventListeners() {
         method: "POST",
         body: JSON.stringify({ path: targetPath }),
       });
+      const rkCount = Number(res.rankings_count || 0);
+      const rkPart = rkCount > 0 ? ` & ${rkCount} ranking(s)` : "";
       showToast(
-        `Exported ${res.feeds_count} feed(s) & ${res.rules_count} rule(s) to ${res.path}`,
+        `Exported ${res.feeds_count} feed(s) & ${res.rules_count} rule(s)${rkPart} to ${res.path}`,
         "success"
       );
       document.getElementById("export-toml-dialog")?.close();
@@ -2730,6 +3673,7 @@ function initEventListeners() {
     const current = flow.conflicts[flow.index];
     if (current) {
       if (current.kind === "feed") flow.overrideFeedUrls.add(current.key);
+      else if (current.kind === "ranking") flow.overrideRankingNames.add(current.key);
       else flow.overrideRuleNames.add(current.key);
     }
     flow.index += 1;
@@ -2955,7 +3899,7 @@ function initEventListeners() {
             ? `, ${res.abstracts_enriched} abstract(s) enriched`
             : "";
         const cancelledNote = res.cancelled ? " (Stopped early by user)" : "";
-        banner.textContent = `Fetched ${res.feeds_fetched} feeds: ${res.newly_inserted} new entries discovered${enrichedNote}, ${res.skipped_known} remembered entries skipped, ${res.entries_evaluated} evaluated by Jev.${cancelledNote}`;
+        banner.textContent = `Fetched ${res.feeds_fetched} feeds: ${res.newly_inserted} new entries discovered${enrichedNote}, ${res.skipped_known} remembered entries skipped, ${res.entries_evaluated} evaluated by decision model.${cancelledNote}`;
       }
 
       if (res.cancelled) {
@@ -2986,6 +3930,350 @@ function initEventListeners() {
   document.getElementById("btn-refresh-feeds").addEventListener("click", () => triggerFeedRefresh(false));
   document.getElementById("btn-score-unscored").addEventListener("click", () => triggerFeedRefresh(true));
 
+  // --- Multi-Ranking Tabs (in Main Nav) & Subset Panel Controls ---
+  const rankingTabsList = document.getElementById("ranking-tabs-list");
+  const newRankingBtn = document.getElementById("btn-toggle-new-ranking");
+  const newRankingForm = document.getElementById("new-ranking-form");
+  const newRankingQueriesGrid = document.getElementById("new-ranking-queries-grid");
+  const activeRankingPanel = document.getElementById("active-ranking-panel");
+
+  if (rankingTabsList) {
+    rankingTabsList.addEventListener("keydown", (e) => {
+      if (!["ArrowLeft", "ArrowRight", "Home", "End"].includes(e.key)) return;
+      const tabs = Array.from(rankingTabsList.querySelectorAll(".ranking-tab"));
+      if (tabs.length <= 1) return;
+      const currentIdx = tabs.indexOf(document.activeElement);
+      if (currentIdx === -1) return;
+      e.preventDefault();
+      let nextIdx = currentIdx;
+      if (e.key === "ArrowRight") nextIdx = (currentIdx + 1) % tabs.length;
+      else if (e.key === "ArrowLeft") nextIdx = (currentIdx - 1 + tabs.length) % tabs.length;
+      else if (e.key === "Home") nextIdx = 0;
+      else if (e.key === "End") nextIdx = tabs.length - 1;
+      const targetTab = tabs[nextIdx];
+      if (targetTab) {
+        const nextId = targetTab.dataset.rankingId || "default";
+        state.activeRankingId = nextId;
+        state.renamingRankingId = null;
+        switchTab("tab-ranked");
+        renderRankingTabsAndPanel();
+        if (state.dirtyTabs.ranked) {
+          loadActiveEntries();
+        } else {
+          recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered: true });
+        }
+      }
+    });
+  }
+
+  newRankingBtn?.addEventListener("click", () => {
+    if (!newRankingForm) return;
+    closeAllJournalDropdowns();
+    const wasOnRanked = getCurrentNavTabId() === "tab-ranked";
+    if (!wasOnRanked) {
+      switchTab("tab-ranked");
+      renderRankingTabsAndPanel();
+      if (state.dirtyTabs.ranked) {
+        loadActiveEntries();
+      }
+      newRankingForm.classList.remove("hidden");
+    } else {
+      newRankingForm.classList.toggle("hidden");
+    }
+    const isNowVisible = !newRankingForm.classList.contains("hidden");
+    newRankingBtn.setAttribute("aria-expanded", isNowVisible ? "true" : "false");
+    if (isNowVisible) {
+      document.getElementById("new-ranking-name").value = "";
+      renderNewRankingQueriesGrid(true);
+      document.getElementById("new-ranking-name")?.focus();
+    }
+  });
+
+  document.getElementById("btn-cancel-new-ranking")?.addEventListener("click", () => {
+    newRankingForm?.classList.add("hidden");
+    newRankingBtn?.setAttribute("aria-expanded", "false");
+  });
+
+  document.getElementById("btn-new-ranking-select-all")?.addEventListener("click", () => {
+    newRankingQueriesGrid?.querySelectorAll(".ranking-query-cb").forEach((cb) => {
+      cb.checked = true;
+      cb.closest(".ranking-query-chip")?.classList.add("is-selected");
+    });
+  });
+
+  document.getElementById("btn-new-ranking-select-none")?.addEventListener("click", () => {
+    newRankingQueriesGrid?.querySelectorAll(".ranking-query-cb").forEach((cb) => {
+      cb.checked = false;
+      cb.closest(".ranking-query-chip")?.classList.remove("is-selected");
+    });
+  });
+
+  newRankingQueriesGrid?.addEventListener("change", (e) => {
+    const cb = e.target.closest(".ranking-query-cb");
+    if (!cb) return;
+    cb.closest(".ranking-query-chip")?.classList.toggle("is-selected", cb.checked);
+  });
+
+  newRankingForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const name = (document.getElementById("new-ranking-name")?.value || "").trim();
+    if (!name) return;
+    const query_ids = Array.from(
+      newRankingQueriesGrid?.querySelectorAll(".ranking-query-cb:checked") || []
+    ).map((cb) => Number(cb.value));
+
+    try {
+      const res = await apiFetch("/api/rankings", {
+        method: "POST",
+        body: JSON.stringify({ name, query_ids }),
+      });
+      if (res && res.counts) {
+        updateCountsUI(res.counts);
+      }
+      if (res && res.ranking) {
+        state.rankings.push(res.ranking);
+        if (!res.counts) {
+          state.counts.rankings = state.rankings.length;
+        }
+        state.activeRankingId = String(res.ranking.id);
+        state.rankingSubsetExpanded = true;
+        state.renamingRankingId = null;
+      } else {
+        await loadRankings();
+      }
+      newRankingForm.reset();
+      newRankingForm.classList.add("hidden");
+      newRankingBtn?.setAttribute("aria-expanded", "false");
+      switchTab("tab-ranked");
+      renderRankingTabsAndPanel();
+      const createdBtn = rankingTabsList?.querySelector(
+        `.ranking-tab[data-ranking-id="${CSS.escape ? CSS.escape(String(state.activeRankingId)) : state.activeRankingId}"]`
+      );
+      if (createdBtn && typeof createdBtn.scrollIntoView === "function") {
+        createdBtn.scrollIntoView({ block: "nearest", inline: "nearest" });
+      }
+      recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered: true });
+      showToast(`Created ranking tab "${name}" — papers re-ranked on the fly!`, "success");
+    } catch (err) {
+      showToast(err.message || "Failed to create ranking tab.", "error");
+    }
+  });
+
+  if (activeRankingPanel) {
+    activeRankingPanel.addEventListener("change", (e) => {
+      const cb = e.target.closest(".ranking-query-cb");
+      if (!cb) return;
+      const activeRk = getActiveRanking();
+      if (!activeRk) return;
+      const nextIds = Array.from(
+        activeRankingPanel.querySelectorAll(".ranking-query-cb:checked")
+      ).map((inp) => Number(inp.value));
+      const allCheckedOnDefault =
+        Boolean(activeRk.is_default) &&
+        state.queries.length > 0 &&
+        nextIds.length === state.queries.length;
+      persistActiveRankingQueryIds(activeRk.id, nextIds, {
+        useAllQueries: allCheckedOnDefault,
+      });
+    });
+
+    activeRankingPanel.addEventListener("dblclick", (e) => {
+      if (!e.target.closest(".ranking-title-editable")) return;
+      const activeRk = getActiveRanking();
+      if (!activeRk) return;
+      state.renamingRankingId = String(activeRk.id);
+      renderRankingTabsAndPanel();
+      const inp = document.getElementById("rename-ranking-input");
+      if (inp) {
+        inp.focus();
+        inp.select();
+      }
+    });
+
+    activeRankingPanel.addEventListener("keydown", (e) => {
+      if (
+        e.key === "Escape" &&
+        !e.isComposing &&
+        e.keyCode !== 229 &&
+        e.target.id === "rename-ranking-input"
+      ) {
+        e.preventDefault();
+        state.renamingRankingId = null;
+        renderRankingTabsAndPanel();
+      }
+    });
+
+    activeRankingPanel.addEventListener("click", async (e) => {
+      const activeRk = getActiveRanking();
+      if (!activeRk) return;
+
+      if (e.target.closest("#btn-active-ranking-select-all")) {
+        const allIds = state.queries.map((q) => Number(q.id));
+        persistActiveRankingQueryIds(activeRk.id, allIds, {
+          useAllQueries: Boolean(activeRk.is_default),
+        });
+        return;
+      }
+
+      if (e.target.closest("#btn-active-ranking-select-none")) {
+        persistActiveRankingQueryIds(activeRk.id, [], { useAllQueries: false });
+        return;
+      }
+
+      if (e.target.closest("#btn-toggle-ranking-subset")) {
+        state.rankingSubsetExpanded = !state.rankingSubsetExpanded;
+        renderRankingTabsAndPanel();
+        return;
+      }
+
+      if (e.target.closest("#btn-start-rename-ranking")) {
+        state.renamingRankingId = String(activeRk.id);
+        renderRankingTabsAndPanel();
+        const inp = document.getElementById("rename-ranking-input");
+        if (inp) {
+          inp.focus();
+          inp.select();
+        }
+        return;
+      }
+
+      if (e.target.closest("#btn-cancel-rename-ranking")) {
+        state.renamingRankingId = null;
+        renderRankingTabsAndPanel();
+        return;
+      }
+
+      if (e.target.closest("#btn-reset-default-ranking")) {
+        try {
+          const res = await apiFetch("/api/rankings/default", {
+            method: "PUT",
+            body: JSON.stringify({ reset: true }),
+          });
+          rankingMutationState.delete("default");
+          if (res && res.ranking) {
+            state.defaultRanking = {
+              ...res.ranking,
+              id: "default",
+              is_default: true,
+            };
+          } else {
+            await loadRankings();
+          }
+          state.renamingRankingId = null;
+          renderRankingTabsAndPanel();
+          recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered: true });
+          showToast(`Reset primary ranking to "${state.defaultRanking.name}".`, "success");
+        } catch (err) {
+          showToast(err.message || "Failed to reset primary ranking.", "error");
+        }
+        return;
+      }
+
+      if (e.target.closest("#btn-delete-active-ranking")) {
+        const rkName = activeRk.name;
+        if (activeRk.is_default) {
+          try {
+            const res = await apiFetch("/api/rankings/default", { method: "DELETE" });
+            rankingMutationState.delete("default");
+            if (res && res.default_ranking) {
+              state.defaultRanking = {
+                ...res.default_ranking,
+                id: "default",
+                is_default: true,
+              };
+            }
+            if (res && Array.isArray(res.rankings)) {
+              state.rankings = res.rankings;
+            }
+            if (res && res.counts) {
+              updateCountsUI(res.counts);
+            } else {
+              state.counts.rankings = state.rankings.length;
+            }
+            state.activeRankingId = "default";
+            state.renamingRankingId = null;
+            renderRankingTabsAndPanel();
+            recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered: true });
+            showToast(
+              `Removed "${rkName}" — "${state.defaultRanking.name}" is now the primary ranking.`,
+              "info"
+            );
+          } catch (err) {
+            showToast(err.message || "Failed to delete ranking tab.", "error");
+          }
+          return;
+        }
+
+        const rkId = Number(activeRk.id);
+        try {
+          const res = await apiFetch(`/api/rankings/${rkId}`, { method: "DELETE" });
+          rankingMutationState.delete(String(rkId));
+          state.rankings = state.rankings.filter((r) => Number(r.id) !== rkId);
+          if (res && res.counts) {
+            updateCountsUI(res.counts);
+          } else {
+            state.counts.rankings = state.rankings.length;
+          }
+          state.activeRankingId = "default";
+          state.renamingRankingId = null;
+          renderRankingTabsAndPanel();
+          recalculateAndRenderActiveRanking({ refreshRemoteStatsIfFiltered: true });
+          showToast(`Removed ranking tab "${rkName}".`, "info");
+        } catch (err) {
+          showToast(err.message || "Failed to delete ranking tab.", "error");
+        }
+      }
+    });
+
+    activeRankingPanel.addEventListener("submit", async (e) => {
+      const form = e.target.closest("#rename-ranking-inline-form");
+      if (!form) return;
+      e.preventDefault();
+      const rawId = String(form.dataset.id || "");
+      const nextName = (document.getElementById("rename-ranking-input")?.value || "").trim();
+      if (!nextName) return;
+      try {
+        if (rawId === "default") {
+          const res = await apiFetch("/api/rankings/default", {
+            method: "PUT",
+            body: JSON.stringify({ name: nextName }),
+          });
+          if (res && res.ranking) {
+            state.defaultRanking = {
+              ...res.ranking,
+              id: "default",
+              is_default: true,
+            };
+          } else {
+            await loadRankings();
+          }
+        } else {
+          const rkId = Number(rawId);
+          const res = await apiFetch(`/api/rankings/${rkId}`, {
+            method: "PUT",
+            body: JSON.stringify({ name: nextName }),
+          });
+          if (res && res.ranking) {
+            const idx = state.rankings.findIndex((r) => Number(r.id) === rkId);
+            if (idx !== -1) {
+              state.rankings[idx] = {
+                ...state.rankings[idx],
+                name: res.ranking.name,
+              };
+            }
+          } else {
+            await loadRankings();
+          }
+        }
+        state.renamingRankingId = null;
+        renderRankingTabsAndPanel();
+        showToast(`Renamed ranking tab to "${nextName}".`, "success");
+      } catch (err) {
+        showToast(err.message || "Failed to rename ranking tab.", "error");
+      }
+    });
+  }
+
   // Reset All Entries (Active + Archived)
   const resetAllBtn = document.getElementById("btn-reset-all");
   if (resetAllBtn) {
@@ -2993,13 +4281,14 @@ function initEventListeners() {
       const total = Number(state.counts.total_remembered_entries || 0);
       const confirmed = window.confirm(
         `Are you sure you want to RESET ALL ${total} RSS entries (both active and archived)?\n\n` +
-          `This will wipe your entire RSS memory blank so all articles will be re-read and re-evaluated with Jev on the next update.`
+          `This will wipe your entire RSS memory blank so all articles will be re-read and re-evaluated with your decision model on the next update.`
       );
       if (!confirmed) return;
 
       resetAllBtn.disabled = true;
       try {
         const res = await apiFetch("/api/entries/reset-all", { method: "POST" });
+        state.allActiveEntries = [];
         updateCountsUI(res.counts);
         const banner = document.getElementById("refresh-summary-banner");
         if (banner) {
@@ -3052,7 +4341,7 @@ function initEventListeners() {
     }
   });
 
-  // Bulk Archive Below Threshold (Optimistic Instant Removal + Background Persist)
+  // Bulk Archive Below Threshold (Optimistic Instant Removal Across All Rankings + Background Persist)
   const bulkThresholdInput = document.getElementById("bulk-threshold-input");
   if (bulkThresholdInput) {
     bulkThresholdInput.addEventListener("input", () => {
@@ -3080,7 +4369,8 @@ function initEventListeners() {
       state.pendingEntryIds.add(id);
     }
 
-    // Immediate optimistic DOM & state update
+    // Immediate optimistic DOM & state update (removes from ALL ranking lists)
+    state.allActiveEntries = state.allActiveEntries.filter((e) => !toArchiveSet.has(Number(e.id)));
     state.activeEntries = state.activeEntries.filter((e) => !toArchiveSet.has(Number(e.id)));
     const container = document.getElementById("active-entries-list");
     if (container) {
@@ -3151,6 +4441,9 @@ function initEventListeners() {
 
     if (idx !== -1) {
       sourceList.splice(idx, 1);
+    }
+    if (isArchiving) {
+      state.allActiveEntries = state.allActiveEntries.filter((e) => Number(e.id) !== id);
     }
     if (cardEl) {
       cardEl.remove();
@@ -3235,8 +4528,10 @@ function initEventListeners() {
       if (entry) {
         switchTab("tab-queries");
         document.getElementById("tester-entry-title").value = entry.title || "";
+        const authorsInp = document.getElementById("tester-entry-authors");
+        if (authorsInp) authorsInp.value = entry.authors || "";
         document.getElementById("tester-entry-summary").value = entry.summary || "";
-        showToast("Loaded entry into Individual Jev Query Tester.", "info");
+        showToast("Loaded entry into Individual Query Tester.", "info");
       }
       return;
     }
@@ -3245,8 +4540,10 @@ function initEventListeners() {
     if (previewEntryTesterBtn) {
       switchTab("tab-queries");
       document.getElementById("tester-entry-title").value = previewEntryTesterBtn.dataset.title || "";
+      const authorsInp = document.getElementById("tester-entry-authors");
+      if (authorsInp) authorsInp.value = previewEntryTesterBtn.dataset.authors || "";
       document.getElementById("tester-entry-summary").value = previewEntryTesterBtn.dataset.summary || "";
-      showToast("Loaded preview entry into Individual Jev Query Tester.", "info");
+      showToast("Loaded preview entry into Individual Query Tester.", "info");
       return;
     }
   });
@@ -3380,7 +4677,41 @@ function initEventListeners() {
     }
   });
 
-  // --- Jev Queries Tab Controls ---
+  // --- Help Modals (? Buttons for Text Queries & Jev Queries) ---
+  const textQueryHelpDialog = document.getElementById("text-query-help-dialog");
+  const jevQueryHelpDialog = document.getElementById("jev-query-help-dialog");
+
+  document.body.addEventListener("click", (e) => {
+    if (e.target.closest(".open-text-query-help")) {
+      e.preventDefault();
+      if (textQueryHelpDialog && !textQueryHelpDialog.open) {
+        textQueryHelpDialog.showModal();
+      }
+      return;
+    }
+    if (e.target.closest(".open-jev-query-help")) {
+      e.preventDefault();
+      if (jevQueryHelpDialog && !jevQueryHelpDialog.open) {
+        jevQueryHelpDialog.showModal();
+      }
+    }
+  });
+
+  document.getElementById("btn-close-text-query-help")?.addEventListener("click", () => {
+    textQueryHelpDialog?.close();
+  });
+  document.getElementById("btn-ok-text-query-help")?.addEventListener("click", () => {
+    textQueryHelpDialog?.close();
+  });
+  document.getElementById("btn-close-jev-query-help")?.addEventListener("click", () => {
+    jevQueryHelpDialog?.close();
+  });
+  document.getElementById("btn-ok-jev-query-help")?.addEventListener("click", () => {
+    jevQueryHelpDialog?.close();
+  });
+
+  // --- Text-Based & Jev Queries Tab Controls ---
+  const newTextQueryForm = document.getElementById("new-text-query-form");
   const newQueryForm = document.getElementById("new-query-form");
   const newQueryTypeSelect = document.getElementById("new-query-type");
   const newLevelsList = document.getElementById("new-query-levels-list");
@@ -3389,6 +4720,106 @@ function initEventListeners() {
     "e.g. Briefly mentions or uses standard off-the-shelf methods",
     "e.g. Primary focus introducing or deeply applying the methodology",
   ];
+
+  function setNewTextQueryError(message = "") {
+    const banner = document.getElementById("new-text-query-error");
+    const textEl = document.getElementById("new-text-query-error-text");
+    if (!banner) return;
+    if (message) {
+      if (textEl) textEl.textContent = message;
+      banner.classList.remove("hidden");
+    } else {
+      if (textEl) textEl.textContent = "";
+      banner.classList.add("hidden");
+    }
+  }
+
+  function syncNewTextQueryTargetUI() {
+    const target = getSelectedRadioValue("new_text_query_target", "text_title_abstract");
+    const isAuthor = target === "text_author";
+    const nameInp = document.getElementById("new-text-query-name");
+    const exprLabel = document.getElementById("new-text-query-expr-label");
+    const exprInp = document.getElementById("new-text-query-expr");
+    const hintEl = document.getElementById("new-text-query-hint");
+
+    if (nameInp) {
+      nameInp.placeholder = isAuthor
+        ? "e.g. Favorite Lab / Author Watchlist"
+        : "e.g. Spiking Plasticity Keywords";
+    }
+    if (exprLabel) {
+      exprLabel.textContent = isAuthor
+        ? "Author Search Expression"
+        : "Title / Abstract Search Expression";
+    }
+    if (exprInp) {
+      exprInp.placeholder = isAuthor
+        ? "e.g. J Doe OR Sofia Muller OR Mario Rossi"
+        : 'e.g. neur* AND (spik* OR "synaptic plasticity") AND NOT (fmri OR eeg)';
+    }
+    if (hintEl) {
+      hintEl.innerHTML = isAuthor
+        ? 'Accent- &amp; format-invariant (<code>Muller</code> = <code>Müller</code>, <code>J Doe</code>, <code>Jane Doe</code>, <code>Doe</code>). Supports <code>AND</code>, <code>OR</code>, <code>NOT</code>, <code>(...)</code>, and <code>;</code>.'
+        : 'Case- &amp; accent-invariant (<code>Muller</code> = <code>Müller</code>). Supports word wildcards (<code>neur*</code>), exact <code>"phrases"</code>, <code>AND</code>, <code>OR</code>, <code>NOT</code>, and <code>(...)</code>.';
+    }
+    setNewTextQueryError("");
+  }
+
+  document.querySelectorAll('input[name="new_text_query_target"]').forEach((radio) => {
+    radio.addEventListener("change", syncNewTextQueryTargetUI);
+  });
+  syncNewTextQueryTargetUI();
+
+  document.getElementById("new-text-query-expr")?.addEventListener("input", () => {
+    setNewTextQueryError("");
+  });
+
+  document.getElementById("btn-toggle-new-text-query")?.addEventListener("click", () => {
+    if (!newTextQueryForm) return;
+    const isNowVisible = newTextQueryForm.classList.toggle("hidden") === false;
+    if (isNowVisible) {
+      newQueryForm?.classList.add("hidden");
+      setNewTextQueryError("");
+      document.getElementById("new-text-query-name")?.focus();
+    }
+  });
+
+  document.getElementById("btn-cancel-new-text-query")?.addEventListener("click", () => {
+    setNewTextQueryError("");
+    newTextQueryForm?.classList.add("hidden");
+  });
+
+  newTextQueryForm?.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    const query_type = getSelectedRadioValue("new_text_query_target", "text_title_abstract");
+    const name = (document.getElementById("new-text-query-name")?.value || "").trim();
+    const weight = Number(document.getElementById("new-text-query-weight")?.value || 1.0);
+    const instructions = (document.getElementById("new-text-query-expr")?.value || "").trim();
+    setNewTextQueryError("");
+
+    try {
+      await apiFetch("/api/queries", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          query_type,
+          instructions,
+          criteria: {},
+          weight,
+          enabled: true,
+        }),
+      });
+      newTextQueryForm.reset();
+      syncNewTextQueryTargetUI();
+      newTextQueryForm.classList.add("hidden");
+      state.dirtyTabs.archive = true;
+      await Promise.all([loadQueries(), loadSettings()]);
+      await loadActiveEntries();
+      showToast("Created text query & scored all papers locally!", "success");
+    } catch (err) {
+      setNewTextQueryError(err.message || "Invalid text query expression.");
+    }
+  });
 
   function syncNewQueryTypeUI() {
     const isScore = newQueryTypeSelect.value === "score";
@@ -3411,7 +4842,10 @@ function initEventListeners() {
   syncNewQueryTypeUI();
 
   document.getElementById("btn-toggle-new-query").addEventListener("click", () => {
-    newQueryForm.classList.toggle("hidden");
+    const isNowVisible = newQueryForm.classList.toggle("hidden") === false;
+    if (isNowVisible) {
+      newTextQueryForm?.classList.add("hidden");
+    }
   });
   document.getElementById("btn-cancel-new-query").addEventListener("click", () => {
     newQueryForm.classList.add("hidden");
@@ -3464,10 +4898,16 @@ function initEventListeners() {
       syncNewQueryTypeUI();
       newQueryForm.classList.add("hidden");
       state.dirtyTabs.archive = true;
-      await loadQueries();
+      await Promise.all([loadQueries(), loadSettings()]);
       await loadActiveEntries();
-      await loadSettings();
-      showToast("Created Jev query!", "success");
+      const hasActiveEntries =
+        Number(state.counts.active_entries || 0) > 0 || state.allActiveEntries.length > 0;
+      showToast(
+        hasActiveEntries
+          ? `Created Decision query! Click '⚡ Score Unscored Active' on ${state.defaultRanking?.name || "Default Ranking"} to evaluate active papers.`
+          : "Created Decision query!",
+        "success"
+      );
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -3505,6 +4945,25 @@ function initEventListeners() {
       return;
     }
 
+    if (e.target.classList.contains("edit-text-target-select")) {
+      const form = e.target.closest(".edit-query-form");
+      if (!form) return;
+      const isAuthor = e.target.value === "text_author";
+      const lbl = form.querySelector(".edit-text-expr-label");
+      const hint = form.querySelector(".edit-text-expr-hint");
+      if (lbl) {
+        lbl.textContent = isAuthor
+          ? "Author Search Expression"
+          : "Title / Abstract Search Expression";
+      }
+      if (hint) {
+        hint.innerHTML = isAuthor
+          ? 'Matches individual authors across formats (<code>J Doe</code>, <code>Jane Doe</code>, <code>Doe</code>, <code>Müller</code> = <code>Muller</code>) with <code>AND</code> / <code>OR</code> / <code>NOT</code>.'
+          : 'Case- &amp; accent-invariant. Supports word wildcards (<code>neur*</code>), exact <code>"phrases"</code>, <code>AND</code>, <code>OR</code>, <code>NOT</code>, and <code>(...)</code>.';
+      }
+      return;
+    }
+
     if (e.target.classList.contains("edit-query-type-select")) {
       const form = e.target.closest(".edit-query-form");
       const isScore = e.target.value === "score";
@@ -3523,7 +4982,7 @@ function initEventListeners() {
       e.stopPropagation();
       const qid = selectTesterBtn.dataset.id;
       document.getElementById("tester-query-select").value = qid;
-      showToast("Selected query in Individual Jev Tester.", "info");
+      showToast("Selected query in Individual Query Tester.", "info");
       return;
     }
 
@@ -3547,10 +5006,9 @@ function initEventListeners() {
       const id = Number(delQueryBtn.dataset.id);
       await apiFetch(`/api/queries/${id}`, { method: "DELETE" });
       state.dirtyTabs.archive = true;
-      await loadQueries();
+      await Promise.all([loadQueries(), loadRankings(), loadSettings()]);
       await loadActiveEntries();
-      await loadSettings();
-      showToast("Deleted Jev query.", "info");
+      showToast("Deleted query.", "info");
     }
   });
 
@@ -3574,35 +5032,73 @@ function initEventListeners() {
     if (!form) return;
     e.preventDefault();
     const id = Number(form.dataset.id);
+    const prevQuery = state.queries.find((q) => Number(q.id) === id) || null;
     const fd = new FormData(form);
+    const nextName = String(fd.get("name") || "").trim();
     const query_type = fd.get("query_type");
+    const nextInstructions = String(fd.get("instructions") || "").trim();
+    const isText = isTextQueryType(query_type);
     let criteria = {};
+    let jevCriteriaChanged = false;
 
-    if (query_type === "score") {
+    if (!isText && query_type === "score") {
       criteria = Array.from(form.querySelectorAll(".score-level-input"))
         .map((inp) => inp.value.trim())
         .filter(Boolean);
-    } else {
+      if (criteria.length < 2) {
+        showToast("Please fill in at least 2 rubric levels.", "error");
+        return;
+      }
+      const prevLevels =
+        prevQuery && Array.isArray(prevQuery.criteria)
+          ? prevQuery.criteria.map((s) => String(s).trim())
+          : [];
+      jevCriteriaChanged =
+        prevLevels.length !== criteria.length ||
+        prevLevels.some((lvl, idx) => lvl !== criteria[idx]);
+    } else if (!isText) {
       const t = (fd.get("true_desc") || "").trim();
       const f = (fd.get("false_desc") || "").trim();
       if (t || f) criteria = { true: t, false: f };
+      const prevT = String((prevQuery && prevQuery.criteria && prevQuery.criteria.true) || "").trim();
+      const prevF = String((prevQuery && prevQuery.criteria && prevQuery.criteria.false) || "").trim();
+      jevCriteriaChanged = prevT !== t || prevF !== f;
     }
+
+    const jevEvalSpecChanged =
+      !isText &&
+      Boolean(prevQuery) &&
+      (prevQuery.query_type !== query_type ||
+        String(prevQuery.instructions || "").trim() !== nextInstructions ||
+        jevCriteriaChanged ||
+        String(prevQuery.name || "").trim() !== nextName);
 
     try {
       await apiFetch(`/api/queries/${id}`, {
         method: "PUT",
         body: JSON.stringify({
-          name: fd.get("name"),
+          name: nextName,
           query_type,
           weight: Number(fd.get("weight") || 1.0),
-          instructions: fd.get("instructions"),
+          instructions: nextInstructions,
           criteria,
         }),
       });
       state.dirtyTabs.archive = true;
       await loadQueries();
       await loadActiveEntries();
-      showToast("Saved Jev query & updated rankings!", "success");
+      const hasActiveEntries =
+        Number(state.counts.active_entries || 0) > 0 || state.allActiveEntries.length > 0;
+      if (isText) {
+        showToast("Saved text query & re-scored all papers locally!", "success");
+      } else if (jevEvalSpecChanged && hasActiveEntries) {
+        showToast(
+          `Saved Decision query! Click '⚡ Score Unscored Active' on ${state.defaultRanking?.name || "Default Ranking"} to re-score active papers.`,
+          "info"
+        );
+      } else {
+        showToast("Saved Decision query & updated rankings!", "success");
+      }
     } catch (err) {
       showToast(err.message, "error");
     }
@@ -3734,8 +5230,9 @@ async function initApp() {
     checkAuthStatus(true),
     loadFeeds(),
     loadQueries(),
-    loadActiveEntries(),
+    loadRankings(),
   ]);
+  await loadActiveEntries();
 }
 
 document.addEventListener("DOMContentLoaded", initApp);

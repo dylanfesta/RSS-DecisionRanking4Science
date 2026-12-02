@@ -10,7 +10,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 pub const USER_AGENT: &str = concat!(
-    "Mozilla/5.0 (X11; Fedora; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0 SmartRSSReader/",
+    "Mozilla/5.0 (X11; Fedora; Linux x86_64; rv:132.0) Gecko/20100101 Firefox/132.0 RSS-DecisionRanking4Science/",
     env!("CARGO_PKG_VERSION")
 );
 
@@ -332,10 +332,10 @@ pub fn parse_feed_content(
                                 item.summary = text_val;
                             }
                         }
-                        "content" | "content:encoded" => {
-                            if item.content.is_empty() && !text_val.is_empty() {
-                                item.content = text_val;
-                            }
+                        "content" | "content:encoded"
+                            if item.content.is_empty() && !text_val.is_empty() =>
+                        {
+                            item.content = text_val;
                         }
                         _ => {}
                     }
@@ -347,10 +347,10 @@ pub fn parse_feed_content(
                                 feed_title_raw = text_val;
                             }
                         }
-                        "description" | "subtitle" => {
-                            if feed_desc_raw.is_empty() && !text_val.is_empty() {
-                                feed_desc_raw = text_val;
-                            }
+                        "description" | "subtitle"
+                            if feed_desc_raw.is_empty() && !text_val.is_empty() =>
+                        {
+                            feed_desc_raw = text_val;
                         }
                         _ => {}
                     }

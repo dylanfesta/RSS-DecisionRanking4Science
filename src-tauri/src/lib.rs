@@ -7,15 +7,19 @@ pub mod jev_client;
 pub mod rss_service;
 pub mod skills_provisioner;
 pub mod sqlite_conn;
+pub mod text_query;
 pub mod version_manager;
 
 use crate::abstract_enricher::{
     count_entries_needing_enrichment, enrich_entries_missing_abstracts,
     enrich_entries_missing_abstracts_with_progress, EnricherEndpoints,
 };
+use crate::text_query::{
+    is_jev_query_type, is_text_query_type, normalize_query_type_alias, test_single_text_query,
+};
 use crate::version_manager::APP_VERSION;
 use crate::config_toml::{
-    apply_toml_import, export_to_toml_string, preview_toml_import, ImportApplyOptions,
+    apply_toml_import, export_to_toml_with_counts, preview_toml_import, ImportApplyOptions,
 };
 use crate::crypto_store::{CryptoError, CryptoStore};
 use crate::database::{Database, CURRENT_ENRICHER_VERSION, DEFAULT_ARCHIVE_RETENTION_DAYS};
@@ -228,10 +232,7 @@ impl AppState {
         }
         *last_sig = current_sig;
         let internal_sig = self.last_internal_db_sig.lock().ok().and_then(|g| *g);
-        if current_sig == internal_sig {
-            return false;
-        }
-        true
+        current_sig != internal_sig
     }
 }
 
@@ -928,6 +929,27 @@ pub async fn dispatch_api_request(
         }
 
         let enabled_queries = state.db.list_queries(true).map_err(|e| (400, e))?;
+        let enabled_jev_queries: Vec<Value> = enabled_queries
+            .iter()
+            .filter(|q| {
+                q.get("query_type")
+                    .and_then(|v| v.as_str())
+                    .map(is_jev_query_type)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+        let enabled_text_queries: Vec<Value> = enabled_queries
+            .iter()
+            .filter(|q| {
+                q.get("query_type")
+                    .and_then(|v| v.as_str())
+                    .map(is_text_query_type)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+
         let api_key = state
             .crypto
             .get_api_key_for_provider(&provider_cfg.provider_id);
@@ -939,10 +961,32 @@ pub async fn dispatch_api_request(
             None
         };
 
+        let mut text_unscored_evaluated = 0usize;
+        if evaluate_unscored_active && !enabled_text_queries.is_empty() {
+            let text_qids: Vec<i64> = enabled_text_queries
+                .iter()
+                .filter_map(|q| q.get("id").and_then(|v| v.as_i64()))
+                .collect();
+            let missing_text_entries = state
+                .db
+                .get_unscored_active_entries(&text_qids)
+                .map_err(|e| (400, e))?;
+            let missing_eids: Vec<i64> = missing_text_entries
+                .iter()
+                .filter_map(|e| e.get("id").and_then(|v| v.as_i64()))
+                .collect();
+            if !missing_eids.is_empty() {
+                text_unscored_evaluated = state
+                    .db
+                    .evaluate_all_text_queries_for_entries(&missing_eids)
+                    .unwrap_or(0);
+            }
+        }
+
         // Pre-compute existing unscored active entries if requested so total progress denominator is exact upfront
         let mut pre_existing_unscored: Vec<(Value, Vec<Value>)> = Vec::new();
-        if evaluate_unscored_active && !enabled_queries.is_empty() {
-            let q_map: HashMap<i64, Value> = enabled_queries
+        if evaluate_unscored_active && !enabled_jev_queries.is_empty() {
+            let q_map: HashMap<i64, Value> = enabled_jev_queries
                 .iter()
                 .filter_map(|q| {
                     q.get("id")
@@ -1016,7 +1060,7 @@ pub async fn dispatch_api_request(
         } else {
             count_entries_needing_enrichment(&combined_enrichment_batch, &state.enricher_endpoints)
         };
-        let planned_jev_total = if !enabled_queries.is_empty() && effective_key.is_some() {
+        let planned_jev_total = if !enabled_jev_queries.is_empty() && effective_key.is_some() {
             discovered_new_count + pre_existing_unscored.len()
         } else {
             0
@@ -1087,7 +1131,7 @@ pub async fn dispatch_api_request(
         let repaired_existing_entries = if !state.refresh_cancel.load(Ordering::Relaxed)
             && (!all_legacy_checked_ids.is_empty() || !upgraded_legacy_pairs.is_empty())
         {
-            let clear_stale_scores = !enabled_queries.is_empty() && effective_key.is_none();
+            let clear_stale_scores = !enabled_jev_queries.is_empty() && effective_key.is_none();
             state
                 .db
                 .apply_abstract_enrichment_upgrades(
@@ -1116,19 +1160,19 @@ pub async fn dispatch_api_request(
         prog.skipped_known = skipped_known;
 
         let mut entries_to_evaluate: Vec<(Value, Vec<Value>)> = Vec::new();
-        if !enabled_queries.is_empty() {
+        if !enabled_jev_queries.is_empty() {
             let mut queued_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
             for entry in &newly_inserted {
                 if let Some(eid) = entry.get("id").and_then(|v| v.as_i64()) {
                     queued_ids.insert(eid);
                 }
-                entries_to_evaluate.push((entry.clone(), enabled_queries.clone()));
+                entries_to_evaluate.push((entry.clone(), enabled_jev_queries.clone()));
             }
             // Re-evaluate any pre-existing active entries whose abstract was just repaired from a standfirst!
             for entry in &repaired_existing_entries {
                 let eid = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
                 if eid > 0 && queued_ids.insert(eid) {
-                    entries_to_evaluate.push((entry.clone(), enabled_queries.clone()));
+                    entries_to_evaluate.push((entry.clone(), enabled_jev_queries.clone()));
                 }
             }
             for (entry, missing_qs) in pre_existing_unscored {
@@ -1139,12 +1183,16 @@ pub async fn dispatch_api_request(
             }
         }
 
-        let mut evaluated_count = 0usize;
+        let mut evaluated_count = if enabled_jev_queries.is_empty() && !enabled_text_queries.is_empty() {
+            newly_inserted.len() + repaired_existing_entries.len() + text_unscored_evaluated
+        } else {
+            0usize
+        };
         let mut evaluation_errors: Vec<Value> = Vec::new();
 
         // Stage 4: Concurrent Jev ranking with pooled HTTP client & live progress
         if !entries_to_evaluate.is_empty()
-            && !enabled_queries.is_empty()
+            && !enabled_jev_queries.is_empty()
             && !state.refresh_cancel.load(Ordering::Relaxed)
         {
             if let Some(ref key_str) = effective_key {
@@ -1363,6 +1411,45 @@ pub async fn dispatch_api_request(
     }
 
     if path == "/api/queries/test" && method_upper == "POST" {
+        let entry_payload = body_obj
+            .get("entry")
+            .cloned()
+            .ok_or_else(|| (400, "Missing entry payload.".to_string()))?;
+
+        let query_obj = if let Some(qid) = body_obj.get("query_id").and_then(|v| v.as_i64()) {
+            state
+                .db
+                .get_query(qid)
+                .map_err(|e| (400, e))?
+                .ok_or_else(|| (404, "Selected query not found.".to_string()))?
+        } else if let Some(cq) = body_obj.get("custom_query") {
+            if cq.is_object() {
+                cq.clone()
+            } else {
+                return Err((400, "Provide either query_id or custom_query.".to_string()));
+            }
+        } else {
+            return Err((400, "Provide either query_id or custom_query.".to_string()));
+        };
+
+        let raw_qtype = query_obj
+            .get("query_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("noul");
+        let norm_qtype = normalize_query_type_alias(raw_qtype);
+        if is_text_query_type(norm_qtype) {
+            let mut normalized_q = query_obj.clone();
+            if let Some(obj) = normalized_q.as_object_mut() {
+                obj.insert(
+                    "query_type".to_string(),
+                    Value::String(norm_qtype.to_string()),
+                );
+            }
+            let res =
+                test_single_text_query(&entry_payload, &normalized_q).map_err(|e| (400, e))?;
+            return Ok(res);
+        }
+
         let settings = state.db.get_settings().map_err(|e| (400, e))?;
         let provider_cfg = resolve_active_provider_config(&settings);
         let api_key_opt = state
@@ -1381,27 +1468,6 @@ pub async fn dispatch_api_request(
                     provider_cfg.provider_name
                 ),
             ));
-        };
-
-        let entry_payload = body_obj
-            .get("entry")
-            .cloned()
-            .ok_or_else(|| (400, "Missing entry payload.".to_string()))?;
-
-        let query_obj = if let Some(qid) = body_obj.get("query_id").and_then(|v| v.as_i64()) {
-            state
-                .db
-                .get_query(qid)
-                .map_err(|e| (400, e))?
-                .ok_or_else(|| (404, "Selected Jev query not found.".to_string()))?
-        } else if let Some(cq) = body_obj.get("custom_query") {
-            if cq.is_object() {
-                cq.clone()
-            } else {
-                return Err((400, "Provide either query_id or custom_query.".to_string()));
-            }
-        } else {
-            return Err((400, "Provide either query_id or custom_query.".to_string()));
         };
 
         let result =
@@ -1447,6 +1513,99 @@ pub async fn dispatch_api_request(
         }
     }
 
+    // --- Multi-Ranking Tabs Endpoints ---
+    if path == "/api/rankings" && method_upper == "GET" {
+        let default_ranking = state.db.get_default_ranking().map_err(|e| (400, e))?;
+        let rankings = state.db.list_rankings().map_err(|e| (400, e))?;
+        return Ok(json!({
+            "default_ranking": default_ranking,
+            "rankings": rankings,
+        }));
+    }
+
+    if path == "/api/rankings" && method_upper == "POST" {
+        let name = body_obj
+            .get("name")
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+        let query_ids: Vec<i64> = body_obj
+            .get("query_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect())
+            .unwrap_or_default();
+        let ranking = state
+            .db
+            .create_ranking(name, &query_ids)
+            .map_err(|e| (400, e))?;
+        let counts = state.db.get_counts().map_err(|e| (400, e))?;
+        return Ok(json!({ "ranking": ranking, "counts": counts }));
+    }
+
+    if path == "/api/rankings/default" {
+        if method_upper == "PUT" {
+            if body_obj
+                .get("reset")
+                .and_then(json_as_bool)
+                .unwrap_or(false)
+            {
+                let rk = state.db.reset_default_ranking().map_err(|e| (400, e))?;
+                return Ok(json!({ "ranking": rk, "default_ranking": rk }));
+            }
+            let name = body_obj.get("name").and_then(|v| v.as_str());
+            let query_ids: Option<Vec<i64>> = body_obj
+                .get("query_ids")
+                .and_then(|v| v.as_array())
+                .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect());
+            let use_all_queries = body_obj.get("use_all_queries").and_then(json_as_bool);
+            let rk = state
+                .db
+                .update_default_ranking(name, query_ids.as_deref(), use_all_queries)
+                .map_err(|e| (400, e))?;
+            return Ok(json!({ "ranking": rk, "default_ranking": rk }));
+        } else if method_upper == "DELETE" {
+            let promoted = state
+                .db
+                .delete_default_ranking_promote_next()
+                .map_err(|e| (400, e))?;
+            let rankings = state.db.list_rankings().map_err(|e| (400, e))?;
+            let counts = state.db.get_counts().map_err(|e| (400, e))?;
+            return Ok(json!({
+                "deleted": true,
+                "default_ranking": promoted,
+                "rankings": rankings,
+                "counts": counts,
+            }));
+        }
+    }
+
+    if let Some(rest) = path.strip_prefix("/api/rankings/") {
+        if let Ok(ranking_id) = rest.parse::<i64>() {
+            if method_upper == "PUT" {
+                let name = body_obj.get("name").and_then(|v| v.as_str());
+                let query_ids: Option<Vec<i64>> = body_obj
+                    .get("query_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect());
+                let position = body_obj.get("position").and_then(|v| v.as_i64());
+                let updated = state
+                    .db
+                    .update_ranking(ranking_id, name, query_ids.as_deref(), position)
+                    .map_err(|e| (400, e))?;
+                match updated {
+                    Some(r) => return Ok(json!({ "ranking": r })),
+                    None => return Err((404, "Ranking not found.".to_string())),
+                }
+            } else if method_upper == "DELETE" {
+                let ok = state.db.delete_ranking(ranking_id).map_err(|e| (400, e))?;
+                if !ok {
+                    return Err((404, "Ranking not found.".to_string()));
+                }
+                let counts = state.db.get_counts().map_err(|e| (400, e))?;
+                return Ok(json!({ "deleted": true, "counts": counts }));
+            }
+        }
+    }
+
     // --- Entries Endpoints ---
     if path == "/api/entries" && method_upper == "GET" {
         let status = query_params
@@ -1485,9 +1644,50 @@ pub async fn dispatch_api_request(
             .map(|s| s.as_str())
             .filter(|s| !s.is_empty());
 
+        let raw_ranking_param = query_params
+            .get("ranking_id")
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty());
+        let force_all_queries = raw_ranking_param
+            .map(|s| s.eq_ignore_ascii_case("all"))
+            .unwrap_or(false);
+        let ranking_id: Option<i64> = match raw_ranking_param {
+            None => None,
+            Some(s) if s.eq_ignore_ascii_case("all") || s.eq_ignore_ascii_case("default") => None,
+            Some(s) => Some(
+                s.parse::<i64>()
+                    .map_err(|_| (400, format!("Invalid ranking_id '{s}'.")))?,
+            ),
+        };
+
+        let explicit_query_ids: Option<Vec<i64>> =
+            if let Some(qids_raw) = query_params.get("query_ids") {
+                let trimmed = qids_raw.trim();
+                if trimmed == "none" {
+                    Some(Vec::new())
+                } else if trimmed.is_empty() {
+                    None
+                } else {
+                    let parsed: Vec<i64> = trimmed
+                        .split(',')
+                        .filter_map(|part| part.trim().parse::<i64>().ok())
+                        .collect();
+                    Some(parsed)
+                }
+            } else {
+                None
+            };
+
         let (entries, counts, feed_stats) = state
             .db
-            .list_entries_page_bundle(status, feed_ids.as_deref(), search)
+            .list_entries_page_bundle_with_ranking_opts(
+                status,
+                feed_ids.as_deref(),
+                search,
+                ranking_id,
+                explicit_query_ids.as_deref(),
+                force_all_queries,
+            )
             .map_err(|e| (400, e))?;
         return Ok(json!({
             "entries": entries,
@@ -1723,19 +1923,115 @@ pub async fn dispatch_api_request(
         }));
     }
 
+    if path == "/api/agent/rankings" && method_upper == "POST" {
+        let id_is_default = body_obj
+            .get("id")
+            .and_then(|v| v.as_str())
+            .map(|s| s.trim().eq_ignore_ascii_case("default"))
+            .unwrap_or(false)
+            || body_obj
+                .get("is_default")
+                .or_else(|| body_obj.get("default"))
+                .and_then(json_as_bool)
+                .unwrap_or(false);
+        let ranking_id = body_obj.get("id").and_then(|v| v.as_i64());
+        let name = body_obj.get("name").and_then(|v| v.as_str());
+        let new_name = body_obj
+            .get("new_name")
+            .or_else(|| body_obj.get("rename"))
+            .and_then(|v| v.as_str());
+        let use_all_queries = body_obj
+            .get("use_all_queries")
+            .or_else(|| body_obj.get("all_queries"))
+            .and_then(json_as_bool);
+        let mut resolved_qids: Option<Vec<i64>> = body_obj
+            .get("query_ids")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_i64()).collect());
+
+        if resolved_qids.is_none() {
+            if let Some(names_arr) = body_obj
+                .get("queries")
+                .or_else(|| body_obj.get("rules"))
+                .and_then(|v| v.as_array())
+            {
+                let all_qs = state.db.list_queries(false).map_err(|e| (400, e))?;
+                let mut ids = Vec::new();
+                for item in names_arr {
+                    if let Some(qid) = item.as_i64() {
+                        ids.push(qid);
+                    } else if let Some(qname) = item.as_str() {
+                        let t = qname.trim();
+                        if let Some(found) = all_qs.iter().find(|q| {
+                            q.get("name")
+                                .and_then(|v| v.as_str())
+                                .map(|n| n.eq_ignore_ascii_case(t))
+                                .unwrap_or(false)
+                        }) {
+                            if let Some(qid) = found.get("id").and_then(|v| v.as_i64()) {
+                                ids.push(qid);
+                            }
+                        } else {
+                            return Err((400, format!("Query '{}' not found.", t)));
+                        }
+                    }
+                }
+                resolved_qids = Some(ids);
+            }
+        }
+
+        let def_rk = state.db.get_default_ranking().map_err(|e| (400, e))?;
+        let def_name = def_rk["name"].as_str().unwrap_or("Default Ranking");
+        let matches_default_name = ranking_id.is_none()
+            && name
+                .map(|n| n.trim().eq_ignore_ascii_case(def_name))
+                .unwrap_or(false);
+
+        if id_is_default || matches_default_name {
+            let target_name = new_name.or(name);
+            let ranking = state
+                .db
+                .update_default_ranking(target_name, resolved_qids.as_deref(), use_all_queries)
+                .map_err(|e| (400, e))?;
+            let counts = state.db.get_counts().map_err(|e| (400, e))?;
+            return Ok(json!({
+                "ranking": ranking,
+                "default_ranking": ranking,
+                "counts": counts,
+            }));
+        }
+
+        let mut target_id = ranking_id;
+        if target_id.is_none() {
+            if let Some(n) = name {
+                if let Some(ex) = state.db.get_ranking_by_name(n).map_err(|e| (400, e))? {
+                    target_id = ex.get("id").and_then(|v| v.as_i64());
+                }
+            }
+        }
+        let effective_name = new_name.or(name);
+        let ranking = state
+            .db
+            .upsert_ranking(effective_name, resolved_qids.as_deref(), target_id)
+            .map_err(|e| (400, e))?;
+        let counts = state.db.get_counts().map_err(|e| (400, e))?;
+        return Ok(json!({ "ranking": ranking, "counts": counts }));
+    }
+
     // --- TOML Config Export / Import Endpoints ---
     if path == "/api/config/export" && method_upper == "GET" {
-        let (toml_text, feeds_count, rules_count) =
-            export_to_toml_string(&state.db).map_err(|e| (400, e))?;
+        let (toml_text, feeds_count, rules_count, rankings_count) =
+            export_to_toml_with_counts(&state.db).map_err(|e| (400, e))?;
         let default_path = state
             .workspace
             .get_data_dir()
-            .join("smart_rss_config.toml");
+            .join("rss_ranking_config.toml");
         return Ok(json!({
             "toml": toml_text,
             "feeds_count": feeds_count,
             "rules_count": rules_count,
-            "suggested_filename": "smart_rss_config.toml",
+            "rankings_count": rankings_count,
+            "suggested_filename": "rss_ranking_config.toml",
             "default_export_path": default_path.to_string_lossy(),
         }));
     }
@@ -1751,7 +2047,7 @@ pub async fn dispatch_api_request(
             None => state
                 .workspace
                 .get_data_dir()
-                .join("smart_rss_config.toml"),
+                .join("rss_ranking_config.toml"),
         };
         if let Some(parent) = target_path.parent() {
             if !parent.as_os_str().is_empty() {
@@ -1759,8 +2055,8 @@ pub async fn dispatch_api_request(
                     .map_err(|e| (400, format!("Failed to create parent folder: {}", e)))?;
             }
         }
-        let (toml_text, feeds_count, rules_count) =
-            export_to_toml_string(&state.db).map_err(|e| (400, e))?;
+        let (toml_text, feeds_count, rules_count, rankings_count) =
+            export_to_toml_with_counts(&state.db).map_err(|e| (400, e))?;
         std::fs::write(&target_path, &toml_text)
             .map_err(|e| (400, format!("Failed to write '{}': {}", target_path.display(), e)))?;
         return Ok(json!({
@@ -1768,6 +2064,7 @@ pub async fn dispatch_api_request(
             "path": target_path.to_string_lossy(),
             "feeds_count": feeds_count,
             "rules_count": rules_count,
+            "rankings_count": rankings_count,
         }));
     }
 
@@ -1819,10 +2116,21 @@ pub async fn dispatch_api_request(
             })
             .unwrap_or_default();
 
+        let override_ranking_names = body_obj
+            .get("override_ranking_names")
+            .and_then(|v| v.as_array())
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|x| x.as_str().map(|s| s.trim().to_lowercase()))
+                    .collect()
+            })
+            .unwrap_or_default();
+
         let opts = ImportApplyOptions {
             override_all,
             override_feed_urls,
             override_rule_names,
+            override_ranking_names,
         };
 
         let summary = apply_toml_import(&state.db, &raw_toml, &opts).map_err(|e| (400, e))?;
@@ -1881,6 +2189,8 @@ pub fn build_axum_router(app_state: AppState) -> Router {
     let shared = Arc::new(HttpServerState { app_state });
     Router::new()
         .route("/", any(handle_index))
+        .route("/styles.css", any(handle_static))
+        .route("/app.js", any(handle_static))
         .route("/static/{*file}", any(handle_static))
         .route("/api/{*rest}", any(handle_api))
         .with_state(shared)
@@ -2747,7 +3057,10 @@ mod tests {
             .join(".agents/skills/manage-rss-feeds/SKILL.md")
             .exists());
         assert!(folder_a
-            .join(".agents/skills/manage-jev-queries/SKILL.md")
+            .join(".agents/skills/manage-text-queries/SKILL.md")
+            .exists());
+        assert!(folder_a
+            .join(".agents/skills/manage-decision-queries/SKILL.md")
             .exists());
         assert!(folder_a
             .join(".agents/skills/import-export-config/SKILL.md")
@@ -2755,8 +3068,8 @@ mod tests {
         assert!(folder_a.join("AGENTS.md").exists());
         assert!(folder_a.join("GEMINI.md").exists());
         assert!(folder_a.join("CLAUDE.md").exists());
-        assert!(folder_a.join("smart-rss").exists());
-        assert!(folder_a.join("smart_rss.db").exists());
+        assert!(folder_a.join("rss-dr4s").exists());
+        assert!(folder_a.join("rss_ranking.db").exists());
 
         // Switch folder to folder_b via PUT /api/workspace
         let switched = dispatch_api_request(
@@ -2772,13 +3085,16 @@ mod tests {
             .join(".agents/skills/manage-rss-feeds/SKILL.md")
             .exists());
         assert!(folder_b
-            .join(".agents/skills/manage-jev-queries/SKILL.md")
+            .join(".agents/skills/manage-text-queries/SKILL.md")
+            .exists());
+        assert!(folder_b
+            .join(".agents/skills/manage-decision-queries/SKILL.md")
             .exists());
         assert!(folder_b
             .join(".agents/skills/import-export-config/SKILL.md")
             .exists());
-        assert!(folder_b.join("smart-rss").exists());
-        assert!(folder_b.join("smart_rss.db").exists());
+        assert!(folder_b.join("rss-dr4s").exists());
+        assert!(folder_b.join("rss_ranking.db").exists());
 
         let _ = std::fs::remove_dir_all(&base_path);
     }
@@ -2923,7 +3239,7 @@ mod tests {
         legacy.insert("jev_model".to_string(), "gpt-4o-mini".to_string());
         state.db.update_settings(&legacy).unwrap();
 
-        let reopened = Database::new(data_dir.join("smart_rss.db"), false).unwrap();
+        let reopened = Database::new(data_dir.join("rss_ranking.db"), false).unwrap();
         let migrated_settings = reopened.get_settings().unwrap();
         let resolved = resolve_active_provider_config(&migrated_settings);
         assert_eq!(resolved.provider_id, "nanogpt");
@@ -4110,9 +4426,9 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         use crate::version_manager::list_version_backups;
 
         let base_path = create_temp_dir("version_upgrade_recovery");
-        let data_dir = base_path.join("SmartRSSReader");
+        let data_dir = base_path.join("RSS-DecisionRanking4Science");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let db_path = data_dir.join("smart_rss.db");
+        let db_path = data_dir.join("rss_ranking.db");
         let secrets_path = data_dir.join("secrets.enc");
 
         // Save an encrypted key in secrets.enc as an Alpha 1 tester would have
@@ -4165,7 +4481,7 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
                 .unwrap();
         }
 
-        // 1. Tester installs and launches v0.2.0-alpha.1 on existing ~/SmartRSSReader (never manually exported TOML!)
+        // 1. Tester installs and launches v0.2.0-alpha.1 on existing ~/RSS-DecisionRanking4Science (never manually exported TOML!)
         let db_v2 = Database::new_with_version(&db_path, "0.2.0-alpha.1", true).unwrap();
         let rep_v2 = db_v2.get_last_upgrade_report();
         assert!(rep_v2.upgraded);
@@ -4174,11 +4490,11 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         assert_eq!(rep_v2.feeds_preserved, 2);
         assert_eq!(rep_v2.rules_preserved, 2);
 
-        // Verify ~/SmartRSSReader/backups/v0.1.0/ contains DB + secrets.enc + auto-exported TOML + manifest
+        // Verify ~/RSS-DecisionRanking4Science/backups/v0.1.0/ contains DB + secrets.enc + auto-exported TOML + manifest
         let v010_backup = data_dir.join("backups").join("v0.1.0");
-        assert!(v010_backup.join("smart_rss.db").exists());
+        assert!(v010_backup.join("rss_ranking.db").exists());
         assert!(v010_backup.join("secrets.enc").exists());
-        assert!(v010_backup.join("smart_rss_config.toml").exists());
+        assert!(v010_backup.join("rss_ranking_config.toml").exists());
         assert!(v010_backup.join("backup_manifest.json").exists());
         assert!(data_dir
             .join("backups")
@@ -4618,11 +4934,11 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
   <item rdf:about="https://www.nature.com/articles/s41583-026-01100-x">
     <title><![CDATA[The what, how and where of statistical learning: a neurocognitive synthesis]]></title>
     <link>https://www.nature.com/articles/s41583-026-01100-x</link>
-    <content:encoded><![CDATA[<p>Nature Reviews Neuroscience, Published online: 25 November 2026; <a href="https://www.nature.com/articles/s41583-026-01100-x">doi:10.1038/s41583-026-01100-x</a></p>The capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Conway et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits.]]></content:encoded>
-    <dc:creator>Christopher M. Conway</dc:creator>
-    <dc:creator>Karolina Janacsek</dc:creator>
-    <dc:creator>Joshua Buffington</dc:creator>
-    <dc:creator>Michael T. Ullman</dc:creator>
+    <content:encoded><![CDATA[<p>Nature Reviews Neuroscience, Published online: 25 November 2026; <a href="https://www.nature.com/articles/s41583-026-01100-x">doi:10.1038/s41583-026-01100-x</a></p>The capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Doe et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits.]]></content:encoded>
+    <dc:creator>Jane M. Doe</dc:creator>
+    <dc:creator>Elena Rossi</dc:creator>
+    <dc:creator>Sofia Müller</dc:creator>
+    <dc:creator>Mario Bianchi</dc:creator>
     <dc:date>2026-11-25</dc:date>
     <prism:doi>10.1038/s41583-026-01100-x</prism:doi>
   </item>
@@ -4638,7 +4954,7 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         .unwrap();
         assert_eq!(
             parsed["entries"][0]["authors"],
-            "Christopher M. Conway, Karolina Janacsek, Joshua Buffington, Michael T. Ullman"
+            "Jane M. Doe, Elena Rossi, Sofia Müller, Mario Bianchi"
         );
 
         // 2. Simulate an existing pre-upgrade DB entry (`abstract_enriched_ver = 0`) stuck with the Nature standfirst
@@ -4755,9 +5071,9 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
                 "journal_title": "Nature Reviews Neuroscience",
                 "title": "The what, how and where of statistical learning: a neurocognitive synthesis",
                 "link": format!("http://{}/articles/s41583-026-01100-x", addr),
-                "authors": "Christopher M. Conway, Karolina Janacsek, Joshua Buffington, Michael T. Ullman",
+                "authors": "Jane M. Doe, Elena Rossi, Sofia Müller, Mario Bianchi",
                 "published_at": "2026-11-25",
-                "summary": "Nature Reviews Neuroscience, Published online: 25 November 2026; doi:10.1038/s41583-026-01100-x\nThe capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Conway et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits."
+                "summary": "Nature Reviews Neuroscience, Published online: 25 November 2026; doi:10.1038/s41583-026-01100-x\nThe capacity to learn regularities in the environment, known as statistical learning, underpins many cognitive abilities. Focusing on three well-established sequential statistical learning tasks, in this Review, Doe et al. consider how statistical learning may be most usefully defined and review the evidence for the involvement of specific learning processes and neural circuits."
             })])
             .unwrap();
         let eid = inserted[0]["id"].as_i64().unwrap();
@@ -4797,6 +5113,1231 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
             .lock()
             .unwrap()
             .contains("Marr’s levels of analysis"));
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[test]
+    fn test_legacy_db_queries_check_constraint_migrates_for_text_queries() {
+        let base_path = create_temp_dir("legacy_queries_check_migration");
+        let db_path = base_path.join("smart_rss.db");
+
+        // Build a pre-v0.1.0-alpha.8 SQLite schema where `queries` had `CHECK (query_type IN ('noul', 'score'))`
+        {
+            let raw_db = Database::new(&db_path, false).unwrap();
+            let conn = raw_db.connect().unwrap();
+            conn.execute_batch(
+                r#"
+                DROP TABLE queries;
+                CREATE TABLE queries (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    query_type TEXT NOT NULL CHECK (query_type IN ('noul', 'score')),
+                    instructions TEXT NOT NULL,
+                    criteria_json TEXT NOT NULL DEFAULT '{}',
+                    weight REAL NOT NULL DEFAULT 1.0,
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    created_at TEXT NOT NULL
+                );
+                INSERT INTO queries (id, name, query_type, instructions, criteria_json, weight, enabled, created_at)
+                VALUES (1, 'Legacy Jev Query', 'noul', 'Is this neuroscience?', '{}', 2.0, 1, '2026-01-01T00:00:00Z');
+                INSERT INTO entries (id, entry_uid, title, authors, summary, status, evaluated_at, created_at)
+                VALUES (1, 'uid_legacy_1', 'Spiking Neurons in Macaque Cortex', 'Jane Doe, Sofia Müller', 'Synaptic plasticity study.', 'active', '2026-01-01T00:00:00Z', '2026-01-01T00:00:00Z');
+                INSERT INTO entry_scores (entry_id, query_id, query_name_snapshot, query_type_snapshot, weight_snapshot, normalized_score, weighted_score_snapshot, raw_outcome_text, confidence, query_snapshot_json, raw_response_json, evaluated_at)
+                VALUES (1, 1, 'Legacy Jev Query', 'noul', 2.0, 0.9, 1.8, 'Yes (90.0% conf)', 0.9, '{"id":1,"name":"Legacy Jev Query","query_type":"noul","weight":2.0,"instructions":"Is this neuroscience?","criteria":{}}', '{}', '2026-01-01T00:00:00Z');
+                "#,
+            )
+            .unwrap();
+        }
+
+        // Opening Database must migrate `queries` cleanly without losing ID=1 or existing entry_scores
+        let db = Database::new(&db_path, false).unwrap();
+        let existing_qs = db.list_queries(false).unwrap();
+        assert_eq!(existing_qs.len(), 1);
+        assert_eq!(existing_qs[0]["id"], 1);
+        assert_eq!(existing_qs[0]["name"], "Legacy Jev Query");
+
+        // Creating both new text query types must succeed AND auto-score existing Entry 1
+        let q_author = db
+            .create_query("Doe Lab", "text_author", "J Doe", &json!({}), 1.5, true)
+            .unwrap();
+        let q_ta = db
+            .create_query(
+                "Spiking Plasticity",
+                "text_title_abstract",
+                "neur* AND \"synaptic plasticity\"",
+                &json!({}),
+                1.0,
+                true,
+            )
+            .unwrap();
+        assert_eq!(q_author["query_type"], "text_author");
+        assert_eq!(q_ta["query_type"], "text_title_abstract");
+
+        let entries = db.list_entries("active", None, None).unwrap();
+        assert_eq!(entries.len(), 1);
+        let q_scores = entries[0]["query_scores"].as_array().unwrap();
+        assert_eq!(q_scores.len(), 3);
+        // Total weighted score = 1.8 (Jev) + 1.5 (J Doe) + 1.0 (neur* AND "synaptic plasticity") = 4.3
+        assert!((entries[0]["weighted_score"].as_f64().unwrap() - 4.3).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_text_queries_author_and_title_abstract_zero_ai_calls_and_locked_key() {
+        use axum::{routing::get, Json};
+        let rss_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+        <rss version="2.0"><channel><title>Journal of Systems Neuroscience</title>
+          <item>
+            <guid>paper_live_1</guid>
+            <title>Recurrent neural dynamics and spike-timing plasticity</title>
+            <author>J. M. Doe, Sofia Müller</author>
+            <description>We model recurrent spiking networks with Hebbian synaptic plasticity.</description>
+          </item>
+          <item>
+            <guid>paper_live_2</guid>
+            <title>Cerebral aneurysm hemodynamics measured with clinical fMRI</title>
+            <author>Claire Martin, Mario Rossi</author>
+            <description>Clinical vascular fMRI and EEG cohort study without neural circuit modeling.</description>
+          </item>
+        </channel></rss>"#;
+
+        let mock_app = Router::new()
+            .route("/feed.rss", get(move || async move { rss_xml }))
+            .route(
+                "/unused/{*any}",
+                get(|| async { (StatusCode::NOT_FOUND, Json(json!({}))) }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let base_path = create_temp_dir("text_queries_zero_ai");
+        let mut state = AppState::new(Some(base_path.join("data")), false).unwrap();
+        state.enricher_endpoints = EnricherEndpoints {
+            arxiv_api_url: format!("http://{}/unused/arxiv", addr),
+            crossref_api_url: format!("http://{}/unused/crossref", addr),
+            openalex_api_url: format!("http://{}/unused/openalex", addr),
+            pubmed_api_url: format!("http://{}/unused/pubmed", addr),
+            europepmc_api_url: format!("http://{}/unused/epmc", addr),
+            semanticscholar_api_url: format!("http://{}/unused/s2", addr),
+            allow_local_or_example_urls: true,
+        };
+
+        // Keep OpenRouter selected with NO API key configured / locked!
+        let auth_status = dispatch_api_request(&state, "GET", "/api/auth/status", None)
+            .await
+            .unwrap();
+        assert_eq!(auth_status["is_unlocked"], false);
+        assert_eq!(auth_status["requires_key"], true);
+
+        // Pre-seed active & archived entries to verify retroactive scoring and edge cases
+        let feed_res = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/feeds",
+            Some(json!({
+                "title": "Journal of Systems Neuroscience",
+                "url": format!("http://{}/feed.rss", addr),
+                "category": "Neuroscience",
+                "enabled": true
+            })),
+        )
+        .await
+        .unwrap();
+        let fid = feed_res["feed"]["id"].as_i64().unwrap();
+
+        let seeded = state
+            .db
+            .insert_new_entries(&[
+                json!({
+                    "entry_uid": "seed_1",
+                    "feed_id": fid,
+                    "journal_title": "Neuron",
+                    "title": "Neurons and cortical computation",
+                    "authors": "Jane Doe, Sofia Mu\u{0308}ller", // NFD combining diaeresis!
+                    "published_at": "2026-11-10",
+                    "summary": "Analysis of neural population codes."
+                }),
+                json!({
+                    "entry_uid": "seed_2",
+                    "feed_id": fid,
+                    "journal_title": "Neuron",
+                    "title": "Author Correction: Synaptic scaling",
+                    "authors": "Claire Martin, Julia Doe",
+                    "published_at": "2026-11-11",
+                    "summary": "Erratum for figure 2."
+                }),
+                json!({
+                    "entry_uid": "seed_arch",
+                    "feed_id": fid,
+                    "journal_title": "Hippocampus",
+                    "title": "Place cells in spatial navigation",
+                    "authors": "Doe, J., O’Connor, S., Éva Kovács, Or Levy",
+                    "published_at": "2026-11-01",
+                    "summary": "Hippocampal theta rhythms."
+                }),
+            ])
+            .unwrap();
+        let seed_arch_id = seeded[2]["id"].as_i64().unwrap();
+        state.db.set_entry_status(seed_arch_id, "archived").unwrap();
+
+        // 1. Invalid text query expressions must fail validation with HTTP 400
+        for bad_payload in [
+            json!({ "name": "Bad1", "query_type": "text_title_abstract", "instructions": "neur* AND (", "weight": 1.0 }),
+            json!({ "name": "Bad2", "query_type": "text_author", "instructions": "   ", "weight": 1.0 }),
+            json!({ "name": "Bad3", "query_type": "text_author", "instructions": "OR Doe", "weight": 1.0 }),
+        ] {
+            let err = dispatch_api_request(&state, "POST", "/api/queries", Some(bad_payload))
+                .await
+                .unwrap_err();
+            assert_eq!(err.0, 400);
+        }
+
+        // 2. Create Author & Title/Abstract queries (positive & negative weights)
+        let q_jane = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/queries",
+            Some(json!({
+                "name": "Jane Doe Exact",
+                "query_type": "text_author",
+                "instructions": "Jane Doe",
+                "weight": 2.0
+            })),
+        )
+        .await
+        .unwrap()["query"]
+            .clone();
+
+        let q_muller_or_kovacs = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/queries",
+            Some(json!({
+                "name": "Muller or Kovacs",
+                "query_type": "text_author",
+                "instructions": "Sofia AND Muller OR Kovacs",
+                "weight": 1.5
+            })),
+        )
+        .await
+        .unwrap()["query"]
+            .clone();
+
+        // Cross-author false-positive guard: "C Doe" must NOT match "Claire Martin, Julia Doe" or "Claire Martin, Jane Doe"
+        let q_c_doe = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/queries",
+            Some(json!({
+                "name": "C Doe Guard",
+                "query_type": "text_author",
+                "instructions": "C Doe",
+                "weight": 5.0
+            })),
+        )
+        .await
+        .unwrap()["query"]
+            .clone();
+
+        let q_ta_boost = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/queries",
+            Some(json!({
+                "name": "Neural Spiking Keyword",
+                "query_type": "text_title_abstract",
+                "instructions": "neur* AND NOT (fmri OR eeg)",
+                "weight": 2.5
+            })),
+        )
+        .await
+        .unwrap()["query"]
+            .clone();
+
+        let q_errata_pen = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/queries",
+            Some(json!({
+                "name": "Erratum Penalty",
+                "query_type": "text_title_abstract",
+                "instructions": "\"author correction\" OR erratum",
+                "weight": -3.0
+            })),
+        )
+        .await
+        .unwrap()["query"]
+            .clone();
+
+        // Verify pre-seeded entries (active AND archived) were scored immediately with 0 API calls!
+        let active_before_refresh = dispatch_api_request(&state, "GET", "/api/entries?status=active", None)
+            .await
+            .unwrap();
+        let act_arr = active_before_refresh["entries"].as_array().unwrap();
+        assert_eq!(act_arr.len(), 2);
+        // seed_1 matches Jane Doe (+2.0) + Sofia Muller (+1.5, NFD!) + neur* (+2.5) + C Doe (0) + Erratum (0) = 6.0
+        assert_eq!(act_arr[0]["entry_uid"], "seed_1");
+        assert!((act_arr[0]["weighted_score"].as_f64().unwrap() - 6.0).abs() < 1e-4);
+        // seed_2 has Claire Martin + Julia Doe -> Jane Doe=0, C Doe=0 (no cross-author mix!), Erratum Penalty=-3.0!
+        assert_eq!(act_arr[1]["entry_uid"], "seed_2");
+        assert!((act_arr[1]["weighted_score"].as_f64().unwrap() - (-3.0)).abs() < 1e-4);
+
+        let arch_before = dispatch_api_request(&state, "GET", "/api/entries?status=archived", None)
+            .await
+            .unwrap();
+        let arch_arr = arch_before["entries"].as_array().unwrap();
+        assert_eq!(arch_arr.len(), 1);
+        // seed_arch has Doe, J., O'Connor, S., Éva Kovács, Or Levy -> Jane Doe (+2.0 via J.) + Muller or Kovacs (+1.5) = 3.5
+        assert!((arch_arr[0]["weighted_score"].as_f64().unwrap() - 3.5).abs() < 1e-4);
+
+        // 3. Test Individual Query Tester (`/api/queries/test`) while API key is LOCKED!
+        let tester_res = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/queries/test",
+            Some(json!({
+                "query_id": q_muller_or_kovacs["id"],
+                "entry": {
+                    "title": "Test",
+                    "authors": "Sofia Müller, J Doe",
+                    "summary": ""
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(tester_res["provider_id"], "local-text");
+        assert_eq!(tester_res["normalized_score"], 1.0);
+        assert!(tester_res["display_value"]
+            .as_str()
+            .unwrap()
+            .contains("Sofia Müller"));
+
+        // 4. Refresh RSS feed while API key is LOCKED (only text queries enabled -> must succeed with 0 errors!)
+        let refresh_res = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/feeds/refresh",
+            Some(json!({ "evaluate_unscored_active": false })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refresh_res["newly_inserted"], 2);
+        assert_eq!(refresh_res["evaluation_errors"].as_array().unwrap().len(), 0);
+
+        let all_active = state.db.list_entries("active", None, None).unwrap();
+        assert_eq!(all_active.len(), 4);
+        let live_1 = all_active
+            .iter()
+            .find(|e| e["title"].as_str().unwrap().contains("Recurrent neural dynamics"))
+            .unwrap();
+        let live_2 = all_active
+            .iter()
+            .find(|e| e["title"].as_str().unwrap().contains("aneurysm"))
+            .unwrap();
+        // live_1 ("J. M. Doe, Sofia Müller"): Jane Doe (+2.0 via symmetric initial match!) + Sofia Muller (+1.5) + neur* (+2.5) = 6.0
+        assert!((live_1["weighted_score"].as_f64().unwrap() - 6.0).abs() < 1e-4);
+        // live_2 ("aneurysm ... clinical fMRI"): `aneurysm` must NOT match `neur*`, so score = 0.0!
+        assert!((live_2["weighted_score"].as_f64().unwrap() - 0.0).abs() < 1e-4);
+
+        // 5. Modify `q_jane` from "Jane Doe" to "J Doe" -> must immediately re-score seed_2 ("Julia Doe") from -3.0 to -1.0!
+        dispatch_api_request(
+            &state,
+            "PUT",
+            &format!("/api/queries/{}", q_jane["id"].as_i64().unwrap()),
+            Some(json!({ "instructions": "J Doe" })),
+        )
+        .await
+        .unwrap();
+
+        let all_active_after_edit = state.db.list_entries("active", None, None).unwrap();
+        let seed_2_after_edit = all_active_after_edit
+            .iter()
+            .find(|e| e["entry_uid"] == "seed_2")
+            .unwrap();
+        // Now "J Doe" (+2.0) matches "Julia Doe", combined with Erratum (-3.0) => -1.0!
+        assert!((seed_2_after_edit["weighted_score"].as_f64().unwrap() - (-1.0)).abs() < 1e-4);
+
+        // Delete text query `q_c_doe` and `q_errata_pen` -> text query scores are removed cleanly
+        dispatch_api_request(
+            &state,
+            "DELETE",
+            &format!("/api/queries/{}", q_c_doe["id"].as_i64().unwrap()),
+            None,
+        )
+        .await
+        .unwrap();
+        dispatch_api_request(
+            &state,
+            "DELETE",
+            &format!("/api/queries/{}", q_errata_pen["id"].as_i64().unwrap()),
+            None,
+        )
+        .await
+        .unwrap();
+        let _ = q_ta_boost;
+
+        let all_active_after_del = state.db.list_entries("active", None, None).unwrap();
+        let seed_2_after = all_active_after_del
+            .iter()
+            .find(|e| e["entry_uid"] == "seed_2")
+            .unwrap();
+        // Erratum (-3.0) deleted, and "J Doe" (+2.0) matches "Julia Doe"!
+        assert!((seed_2_after["weighted_score"].as_f64().unwrap() - 2.0).abs() < 1e-4);
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_multi_ranking_tabs_on_the_fly_archived_behavior_cli_and_toml() {
+        use axum::{
+            routing::{get, post},
+            Json,
+        };
+        let jev_calls = Arc::new(Mutex::new(0usize));
+        let jev_calls_cl = Arc::clone(&jev_calls);
+
+        let mock_app = Router::new()
+            .route(
+                "/empty.rss",
+                get(|| async {
+                    r#"<?xml version="1.0" encoding="UTF-8"?><rss version="2.0"><channel><title>Empty</title></channel></rss>"#
+                }),
+            )
+            .route(
+                "/unused/{*any}",
+                get(|| async { (StatusCode::NOT_FOUND, Json(json!({}))) }),
+            )
+            .route(
+                "/jev/v1/decisions",
+                post(move |Json(body): Json<Value>| {
+                    let counter = Arc::clone(&jev_calls_cl);
+                    async move {
+                        *counter.lock().unwrap() += 1;
+                        let title = body["state"]["title"].as_str().unwrap_or("");
+                        let qs = body["questions"].as_object().unwrap();
+                        let mut answers = serde_json::Map::new();
+                        for (k, q) in qs {
+                            let instr = q["instructions"].as_str().unwrap_or("");
+                            if q["type"] == "noul" {
+                                let p = if instr.contains("primate") {
+                                    if title.contains("Macaque") {
+                                        0.95
+                                    } else {
+                                        0.05
+                                    }
+                                } else {
+                                    // Neuroscience core (if modified later with "UPDATED", return 0.50)
+                                    if instr.contains("UPDATED") {
+                                        0.50
+                                    } else {
+                                        0.90
+                                    }
+                                };
+                                answers.insert(
+                                    k.clone(),
+                                    json!({ "type": "noul", "noul": p, "confidence": 0.92 }),
+                                );
+                            } else {
+                                // Spiking network models rubric (3 levels -> 0..2)
+                                let probs = if title.contains("Spiking") {
+                                    vec![0.0, 0.0, 1.0] // norm = 1.0
+                                } else {
+                                    vec![1.0, 0.0, 0.0] // norm = 0.0
+                                };
+                                answers.insert(
+                                    k.clone(),
+                                    json!({
+                                        "type": "score",
+                                        "score": if title.contains("Spiking") { 2.0 } else { 0.0 },
+                                        "confidence": 0.90,
+                                        "legend": ["None", "Basic", "Spiking Model"],
+                                        "probabilities": probs
+                                    }),
+                                );
+                            }
+                        }
+                        Json(json!({ "model": "jev-test", "answers": answers }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let base_path = create_temp_dir("multi_ranking_full");
+        let data_dir = base_path.join("data");
+        let mut state = AppState::new(Some(data_dir.clone()), false).unwrap();
+        state.enricher_endpoints = EnricherEndpoints {
+            arxiv_api_url: format!("http://{}/unused/arxiv", addr),
+            crossref_api_url: format!("http://{}/unused/crossref", addr),
+            openalex_api_url: format!("http://{}/unused/openalex", addr),
+            pubmed_api_url: format!("http://{}/unused/pubmed", addr),
+            europepmc_api_url: format!("http://{}/unused/epmc", addr),
+            semanticscholar_api_url: format!("http://{}/unused/s2", addr),
+            allow_local_or_example_urls: true,
+        };
+
+        dispatch_api_request(
+            &state,
+            "PUT",
+            "/api/settings",
+            Some(json!({
+                "ai_provider": "local-decider",
+                "provider_api_url": format!("http://{}/jev/v1/decisions", addr),
+                "jev_model": "jev-test"
+            })),
+        )
+        .await
+        .unwrap();
+
+        let feed = state
+            .db
+            .create_feed(
+                "Neuro Journal",
+                &format!("http://{}/empty.rss", addr),
+                "Neuroscience",
+                true,
+            )
+            .unwrap();
+        let fid = feed["id"].as_i64().unwrap();
+
+        // Create 4 queries (2 Jev + 2 Text)
+        let q_neuro = state
+            .db
+            .create_query("Neuroscience Core", "noul", "Is this neuroscience?", &json!({}), 1.0, true)
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let q_primate = state
+            .db
+            .create_query(
+                "Primate Experiments",
+                "noul",
+                "Does this involve primate recordings?",
+                &json!({}),
+                3.0,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let q_spiking = state
+            .db
+            .create_query(
+                "Spiking Network Models",
+                "score",
+                "Rate spiking network modeling depth.",
+                &json!(["None", "Basic", "Spiking Model"]),
+                3.0,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let q_plasticity = state
+            .db
+            .create_query(
+                "Plasticity Keywords",
+                "text_title_abstract",
+                "plasticity OR stdp",
+                &json!({}),
+                2.0,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        // Insert 3 papers
+        let inserted = state
+            .db
+            .insert_new_entries(&[
+                json!({
+                    "entry_uid": "p_primate",
+                    "feed_id": fid,
+                    "journal_title": "Neuron",
+                    "title": "Macaque prefrontal decision recordings",
+                    "authors": "A. Researcher",
+                    "published_at": "2026-11-20",
+                    "summary": "Electrophysiology in behaving monkeys."
+                }),
+                json!({
+                    "entry_uid": "p_spiking",
+                    "feed_id": fid,
+                    "journal_title": "Neural Computation",
+                    "title": "Spiking network dynamics with STDP synaptic plasticity",
+                    "authors": "Jane Doe",
+                    "published_at": "2026-11-21",
+                    "summary": "Recurrent spiking networks and Hebbian plasticity."
+                }),
+                json!({
+                    "entry_uid": "p_general",
+                    "feed_id": fid,
+                    "journal_title": "J Neurosci",
+                    "title": "Glial metabolism in mouse retina",
+                    "authors": "B. Scientist",
+                    "published_at": "2026-11-22",
+                    "summary": "Metabolic imaging in rodent retina."
+                }),
+            ])
+            .unwrap();
+        let id_spiking = inserted[1]["id"].as_i64().unwrap();
+
+        // Score unscored active entries ONCE
+        let refresh_1 = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/feeds/refresh",
+            Some(json!({ "evaluate_unscored_active": true })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refresh_1["entries_evaluated"], 3);
+        assert_eq!(*jev_calls.lock().unwrap(), 3);
+
+        // Create two custom Multi-Ranking tabs via API — ZERO new Jev calls!
+        let rk1 = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/rankings",
+            Some(json!({
+                "name": "Neuro & Primate",
+                "query_ids": [q_neuro, q_primate]
+            })),
+        )
+        .await
+        .unwrap()["ranking"]
+            .clone();
+        let rk1_id = rk1["id"].as_i64().unwrap();
+
+        let rk2 = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/rankings",
+            Some(json!({
+                "name": "Spiking & Plasticity",
+                "query_ids": [q_spiking, q_plasticity]
+            })),
+        )
+        .await
+        .unwrap()["ranking"]
+            .clone();
+        let rk2_id = rk2["id"].as_i64().unwrap();
+
+        // Duplicate ranking name must return HTTP 400
+        assert_eq!(
+            dispatch_api_request(
+                &state,
+                "POST",
+                "/api/rankings",
+                Some(json!({ "name": "Neuro & Primate", "query_ids": [q_neuro] })),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            400
+        );
+
+        // Verify Jev call count did NOT increase!
+        assert_eq!(*jev_calls.lock().unwrap(), 3);
+
+        // Verify Ranking Tab 1 ("Neuro & Primate") puts `p_primate` #1!
+        let tab1_res = dispatch_api_request(
+            &state,
+            "GET",
+            &format!("/api/entries?status=active&ranking_id={rk1_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+        let tab1_entries = tab1_res["entries"].as_array().unwrap();
+        assert_eq!(tab1_entries[0]["entry_uid"], "p_primate");
+        assert_eq!(tab1_entries[0]["query_scores"].as_array().unwrap().len(), 2);
+        assert_eq!(tab1_entries[0]["all_query_scores"].as_array().unwrap().len(), 4);
+        // p_primate on Tab 1: 1.0*0.90 + 3.0*0.95 = 0.90 + 2.85 = 3.75 / 4.0
+        assert!((tab1_entries[0]["weighted_score"].as_f64().unwrap() - 3.75).abs() < 1e-3);
+
+        // Verify Ranking Tab 2 ("Spiking & Plasticity") puts `p_spiking` #1!
+        let tab2_res = dispatch_api_request(
+            &state,
+            "GET",
+            &format!("/api/entries?status=active&ranking_id={rk2_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+        let tab2_entries = tab2_res["entries"].as_array().unwrap();
+        assert_eq!(tab2_entries[0]["entry_uid"], "p_spiking");
+        // p_spiking on Tab 2: 3.0*1.0 + 2.0*1.0 = 5.0 / 5.0 (100%)
+        assert!((tab2_entries[0]["weighted_score"].as_f64().unwrap() - 5.0).abs() < 1e-3);
+        assert!((tab2_entries[0]["relevance_pct"].as_f64().unwrap() - 100.0).abs() < 0.2);
+        // p_primate on Tab 2 has 0.0!
+        let primate_on_tab2 = tab2_entries
+            .iter()
+            .find(|e| e["entry_uid"] == "p_primate")
+            .unwrap();
+        assert!((primate_on_tab2["weighted_score"].as_f64().unwrap() - 0.0).abs() < 1e-3);
+
+        // Modify Ranking Tab 1 to empty subset `[]`, then to `[q_plasticity]` — recalculates on the fly!
+        dispatch_api_request(
+            &state,
+            "PUT",
+            &format!("/api/rankings/{rk1_id}"),
+            Some(json!({ "query_ids": [] })),
+        )
+        .await
+        .unwrap();
+        let empty_subset_res = dispatch_api_request(
+            &state,
+            "GET",
+            &format!("/api/entries?status=active&ranking_id={rk1_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(empty_subset_res["entries"][0]["is_scored"], false);
+        assert_eq!(
+            empty_subset_res["entries"][0]["all_query_scores"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
+
+        dispatch_api_request(
+            &state,
+            "PUT",
+            &format!("/api/rankings/{rk1_id}"),
+            Some(json!({ "query_ids": [q_neuro, q_primate] })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(*jev_calls.lock().unwrap(), 3);
+
+        // Archive `p_spiking`: must disappear from All Queries, Tab 1, AND Tab 2, while retaining all 4 scores in Archive!
+        dispatch_api_request(
+            &state,
+            "POST",
+            &format!("/api/entries/{id_spiking}/archive"),
+            None,
+        )
+        .await
+        .unwrap();
+
+        for url in [
+            "/api/entries?status=active".to_string(),
+            format!("/api/entries?status=active&ranking_id={rk1_id}"),
+            format!("/api/entries?status=active&ranking_id={rk2_id}"),
+        ] {
+            let r = dispatch_api_request(&state, "GET", &url, None).await.unwrap();
+            let ids: Vec<i64> = r["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["id"].as_i64().unwrap())
+                .collect();
+            assert!(!ids.contains(&id_spiking));
+            assert_eq!(ids.len(), 2);
+        }
+
+        // Archived view ignores ranking_id and preserves scores for all 4 queries!
+        let arch_res = dispatch_api_request(
+            &state,
+            "GET",
+            &format!("/api/entries?status=archived&ranking_id={rk1_id}"),
+            None,
+        )
+        .await
+        .unwrap();
+        let arch_entries = arch_res["entries"].as_array().unwrap();
+        assert_eq!(arch_entries.len(), 1);
+        assert_eq!(arch_entries[0]["entry_uid"], "p_spiking");
+        assert_eq!(arch_entries[0]["query_scores"].as_array().unwrap().len(), 4);
+
+        // Modify Jev query `q_neuro` instructions -> snapshot preserved (`query_modified_since_run: true`),
+        // then `evaluate_unscored_active: true` re-evaluates the 2 active entries!
+        dispatch_api_request(
+            &state,
+            "PUT",
+            &format!("/api/queries/{q_neuro}"),
+            Some(json!({ "instructions": "Is this neuroscience? UPDATED" })),
+        )
+        .await
+        .unwrap();
+        let before_rescore = state.db.list_entries("active", None, None).unwrap();
+        let q_neuro_row = before_rescore[0]["query_scores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|qs| qs["query_id"] == q_neuro)
+            .unwrap();
+        assert_eq!(q_neuro_row["query_modified_since_run"], true);
+
+        let refresh_modified = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/feeds/refresh",
+            Some(json!({ "evaluate_unscored_active": true })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refresh_modified["entries_evaluated"], 2);
+        assert_eq!(*jev_calls.lock().unwrap(), 5);
+        let after_rescore = state.db.list_entries("active", None, None).unwrap();
+        let q_neuro_after = after_rescore[0]["query_scores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|qs| qs["query_id"] == q_neuro)
+            .unwrap();
+        assert_eq!(q_neuro_after["query_modified_since_run"], false);
+        assert!((q_neuro_after["normalized_score"].as_f64().unwrap() - 0.50).abs() < 1e-4);
+
+        // Test AgentAPI CLI layer for rankings & entries --ranking
+        let agent = crate::agent_cli::AgentAPI::new(Some(data_dir.clone()), false).unwrap();
+        let cli_rk = agent
+            .upsert_ranking(
+                "CLI Custom Tab",
+                &[
+                    "Neuroscience Core".to_string(),
+                    "Plasticity Keywords".to_string(),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(cli_rk["ranking"]["name"], "CLI Custom Tab");
+        assert_eq!(agent.list_rankings().unwrap().len(), 3);
+        let cli_entries = agent
+            .list_entries_for_ranking("active", None, None, Some("CLI Custom Tab"), 10)
+            .unwrap();
+        assert_eq!(cli_entries.len(), 2);
+        agent.remove_ranking(None, Some("CLI Custom Tab")).unwrap();
+        assert_eq!(agent.list_rankings().unwrap().len(), 2);
+
+        // Test TOML Export & Import roundtrip (including text queries, rankings_count & [[rankings]])
+        let export_res = dispatch_api_request(&state, "GET", "/api/config/export", None)
+            .await
+            .unwrap();
+        assert_eq!(export_res["rankings_count"], 2);
+        let toml_text = export_res["toml"].as_str().unwrap().to_string();
+        assert!(toml_text.contains("[[rankings]]"));
+        assert!(toml_text.contains("text_title_abstract"));
+
+        let export_file_path = base_path.join("exported_cfg.toml");
+        let export_file_res = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/config/export-file",
+            Some(json!({ "path": export_file_path.to_string_lossy() })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(export_file_res["rankings_count"], 2);
+
+        // Previewing import against existing state must detect ranking conflicts and populate `existing.rules`
+        let preview_conflict_res = dispatch_api_request(
+            &state,
+            "POST",
+            "/api/config/import/preview",
+            Some(json!({ "toml": toml_text })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            preview_conflict_res["conflicting_rankings"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            preview_conflict_res["conflicting_rankings"][0]["existing"]["rules"],
+            json!(["Neuroscience Core", "Primate Experiments"])
+        );
+
+        // Adding `true`/`false` criteria to a noul query that previously had empty `{}` criteria marks it modified
+        dispatch_api_request(
+            &state,
+            "PUT",
+            &format!("/api/queries/{q_primate}"),
+            Some(json!({
+                "criteria": {
+                    "true": "Invasive primate recordings",
+                    "false": "Non-primate study"
+                }
+            })),
+        )
+        .await
+        .unwrap();
+        let after_crit_edit = state.db.list_entries("active", None, None).unwrap();
+        let q_primate_row = after_crit_edit[0]["query_scores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|qs| qs["query_id"] == q_primate)
+            .unwrap();
+        assert_eq!(q_primate_row["query_modified_since_run"], true);
+
+        let fresh_dir = base_path.join("fresh_import_data");
+        let fresh_state = AppState::new(Some(fresh_dir), false).unwrap();
+        let import_res = dispatch_api_request(
+            &fresh_state,
+            "POST",
+            "/api/config/import/apply",
+            Some(json!({ "toml": toml_text, "override_all": true })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(import_res["rules_added"], 4);
+        assert_eq!(import_res["rankings_added"], 2);
+        let imported_rankings = fresh_state.db.list_rankings().unwrap();
+        assert_eq!(imported_rankings.len(), 2);
+        assert_eq!(imported_rankings[0]["query_ids"].as_array().unwrap().len(), 2);
+
+        // Partial/selective TOML import where [[rankings]] references kept + overridden + new + unknown rules
+        let mixed_toml = r#"
+version = 1
+
+[[rules]]
+name = "Neuroscience Core"
+type = "noul"
+weight = 9.0
+enabled = true
+instructions = "Should be skipped/kept"
+
+[[rules]]
+name = "Plasticity Keywords"
+type = "text_title_abstract"
+weight = 4.5
+enabled = true
+instructions = "plasticity OR hebbian"
+
+[[rules]]
+name = "Author Watchlist"
+type = "text_author"
+weight = 2.0
+enabled = true
+instructions = "Jane Doe OR Sofia Muller"
+
+[[rankings]]
+name = "Spiking & Plasticity"
+rules = ["Neuroscience Core", "Plasticity Keywords", "Author Watchlist", "Ghost Missing Rule"]
+"#;
+        let mixed_apply = dispatch_api_request(
+            &fresh_state,
+            "POST",
+            "/api/config/import/apply",
+            Some(json!({
+                "toml": mixed_toml,
+                "override_all": false,
+                "override_rule_names": ["plasticity keywords"],
+                "override_ranking_names": ["spiking & plasticity"]
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(mixed_apply["rules_added"], 1);
+        assert_eq!(mixed_apply["rules_overridden"], 1);
+        assert_eq!(mixed_apply["rules_skipped"], 1);
+        assert_eq!(mixed_apply["rankings_overridden"], 1);
+        let fresh_queries = fresh_state.db.list_queries(false).unwrap();
+        let kept_neuro = fresh_queries.iter().find(|q| q["name"] == "Neuroscience Core").unwrap();
+        assert!((kept_neuro["weight"].as_f64().unwrap() - 1.0).abs() < 1e-4);
+        let ov_plast = fresh_queries.iter().find(|q| q["name"] == "Plasticity Keywords").unwrap();
+        assert!((ov_plast["weight"].as_f64().unwrap() - 4.5).abs() < 1e-4);
+        let new_auth = fresh_queries.iter().find(|q| q["name"] == "Author Watchlist").unwrap();
+        let fresh_rks = fresh_state.db.list_rankings().unwrap();
+        let ov_rk = fresh_rks.iter().find(|r| r["name"] == "Spiking & Plasticity").unwrap();
+        assert_eq!(
+            ov_rk["query_ids"],
+            json!([
+                kept_neuro["id"].as_i64().unwrap(),
+                ov_plast["id"].as_i64().unwrap(),
+                new_auth["id"].as_i64().unwrap()
+            ])
+        );
+
+        // Verify embedded Axum router serves /, /styles.css, and /app.js with 200 OK
+        let app_router = build_axum_router(fresh_state.clone());
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_addr = app_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(app_listener, app_router).await;
+        });
+        let http = reqwest::Client::builder().no_proxy().build().unwrap();
+        for (asset_path, expected_ct) in [
+            ("/", "text/html"),
+            ("/styles.css", "text/css"),
+            ("/app.js", "application/javascript"),
+        ] {
+            let resp = http
+                .get(format!("http://{}{}", app_addr, asset_path))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(resp.status(), reqwest::StatusCode::OK);
+            let ct = resp
+                .headers()
+                .get(reqwest::header::CONTENT_TYPE)
+                .unwrap()
+                .to_str()
+                .unwrap();
+            assert!(ct.contains(expected_ct), "Unexpected Content-Type '{ct}' for {asset_path}");
+        }
+
+        // Deleting a query cleans its ID from rankings automatically
+        dispatch_api_request(&state, "DELETE", &format!("/api/queries/{q_primate}"), None)
+            .await
+            .unwrap();
+        let rk1_after_del = state.db.get_ranking(rk1_id).unwrap().unwrap();
+        assert_eq!(rk1_after_del["query_ids"], json!([q_neuro]));
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_customizable_default_ranking_rename_subset_cli_toml_and_promotion() {
+        let base_path = create_temp_dir("default_ranking_custom");
+        let data_dir = base_path.join("data");
+        let state = AppState::new(Some(data_dir.clone()), false).unwrap();
+
+        let feed = state
+            .db
+            .create_feed(
+                "Journal of Neuroscience",
+                "https://example.org/jneuro.rss",
+                "Neuroscience",
+                true,
+            )
+            .unwrap();
+        let fid = feed["id"].as_i64().unwrap();
+
+        let q_author = state
+            .db
+            .create_query(
+                "Collaborator Authors",
+                "text_author",
+                "Jane Doe OR Sofia Muller",
+                &json!({}),
+                2.0,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let q_plasticity = state
+            .db
+            .create_query(
+                "Plasticity Keywords",
+                "text_title_abstract",
+                "plasticity OR stdp",
+                &json!({}),
+                3.0,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        state
+            .db
+            .insert_new_entries(&[
+                json!({
+                    "entry_uid": "e_author_only",
+                    "feed_id": fid,
+                    "journal_title": "J Neurosci",
+                    "title": "Cortical sensory encoding in mice",
+                    "authors": "Jane Doe, Mario Rossi",
+                    "published_at": "2026-11-20",
+                    "summary": "Sensory gain control without synaptic changes."
+                }),
+                json!({
+                    "entry_uid": "e_plasticity_only",
+                    "feed_id": fid,
+                    "journal_title": "J Neurosci",
+                    "title": "Hebbian STDP synaptic plasticity in recurrent circuits",
+                    "authors": "Claire Martin, Elena Rossi",
+                    "published_at": "2026-11-21",
+                    "summary": "Spike-timing-dependent plasticity rules."
+                }),
+            ])
+            .unwrap();
+
+        // 1. Initial GET /api/rankings exposes `default_ranking` with all queries included
+        let init_rks = dispatch_api_request(&state, "GET", "/api/rankings", None)
+            .await
+            .unwrap();
+        assert_eq!(init_rks["default_ranking"]["name"], "Default Ranking");
+        assert_eq!(init_rks["default_ranking"]["use_all_queries"], true);
+        assert_eq!(
+            init_rks["default_ranking"]["query_ids"],
+            json!([q_author, q_plasticity])
+        );
+
+        // Initially `e_plasticity_only` (3.0) ranks above `e_author_only` (2.0) on Default Ranking
+        let init_entries = dispatch_api_request(&state, "GET", "/api/entries?status=active", None)
+            .await
+            .unwrap();
+        assert_eq!(init_entries["entries"][0]["entry_uid"], "e_plasticity_only");
+
+        // Deleting sole ranking tab must return 400
+        assert_eq!(
+            dispatch_api_request(&state, "DELETE", "/api/rankings/default", None)
+                .await
+                .unwrap_err()
+                .0,
+            400
+        );
+
+        // 2. Customize Default Ranking: rename to "Author Priority" and select only `[q_author]`
+        let upd_def = dispatch_api_request(
+            &state,
+            "PUT",
+            "/api/rankings/default",
+            Some(json!({
+                "name": "Author Priority",
+                "query_ids": [q_author],
+                "use_all_queries": false
+            })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(upd_def["ranking"]["name"], "Author Priority");
+        assert_eq!(upd_def["ranking"]["use_all_queries"], false);
+        assert_eq!(upd_def["ranking"]["query_ids"], json!([q_author]));
+
+        // Creating a custom ranking with the same name as the renamed primary ranking must fail with 400
+        assert_eq!(
+            dispatch_api_request(
+                &state,
+                "POST",
+                "/api/rankings",
+                Some(json!({ "name": "author priority", "query_ids": [q_plasticity] })),
+            )
+            .await
+            .unwrap_err()
+            .0,
+            400
+        );
+
+        // Both `/api/entries?status=active` and `ranking_id=default` now rank `e_author_only` #1
+        // while still returning `all_query_scores` (length 2) for instant client-side tab switching!
+        for url in [
+            "/api/entries?status=active",
+            "/api/entries?status=active&ranking_id=default",
+        ] {
+            let res = dispatch_api_request(&state, "GET", url, None)
+                .await
+                .unwrap();
+            assert_eq!(res["entries"][0]["entry_uid"], "e_author_only");
+            assert_eq!(res["entries"][0]["query_scores"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                res["entries"][0]["all_query_scores"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                2
+            );
+        }
+
+        // `ranking_id=all` still returns raw unfiltered all-queries ordering (`e_plasticity_only` #1)
+        let raw_all = dispatch_api_request(
+            &state,
+            "GET",
+            "/api/entries?status=active&ranking_id=all",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(raw_all["entries"][0]["entry_uid"], "e_plasticity_only");
+
+        // 3. TOML export & import preserves customized primary ranking (`default = true`)
+        let exp = dispatch_api_request(&state, "GET", "/api/config/export", None)
+            .await
+            .unwrap();
+        assert_eq!(exp["rankings_count"], 1);
+        let toml_str = exp["toml"].as_str().unwrap().to_string();
+        assert!(toml_str.contains("default = true"));
+        assert!(toml_str.contains("name = \"Author Priority\""));
+
+        let imported_dir = base_path.join("imported_data");
+        let imported_state = AppState::new(Some(imported_dir), false).unwrap();
+        let imp_res = dispatch_api_request(
+            &imported_state,
+            "POST",
+            "/api/config/import/apply",
+            Some(json!({ "toml": toml_str, "override_all": false })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(imp_res["rankings_added"], 1);
+        let imp_def = imported_state.db.get_default_ranking().unwrap();
+        assert_eq!(imp_def["name"], "Author Priority");
+        assert_eq!(imp_def["use_all_queries"], false);
+        assert_eq!(imp_def["query_ids"].as_array().unwrap().len(), 1);
+
+        // 4. Create a second tab ("Plasticity Tab"), then delete the primary tab -> promotes "Plasticity Tab"!
+        dispatch_api_request(
+            &state,
+            "POST",
+            "/api/rankings",
+            Some(json!({
+                "name": "Plasticity Tab",
+                "query_ids": [q_plasticity]
+            })),
+        )
+        .await
+        .unwrap();
+
+        let del_def = dispatch_api_request(&state, "DELETE", "/api/rankings/default", None)
+            .await
+            .unwrap();
+        assert_eq!(del_def["default_ranking"]["name"], "Plasticity Tab");
+        assert_eq!(del_def["default_ranking"]["query_ids"], json!([q_plasticity]));
+        assert_eq!(del_def["rankings"].as_array().unwrap().len(), 0);
+
+        // 5. Reset primary ranking via CLI (`rankings reset-default`) & verify new queries auto-include!
+        let parsed_cli = CliArgs::parse_from([
+            "smart-rss",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "rankings",
+            "reset-default",
+        ]);
+        let cli_reset = execute_cli_resource(parsed_cli.resource.unwrap(), parsed_cli.data_dir)
+            .await
+            .unwrap();
+        assert_eq!(cli_reset["default_ranking"]["name"], "Default Ranking");
+        assert_eq!(cli_reset["default_ranking"]["use_all_queries"], true);
+
+        let q_new = state
+            .db
+            .create_query(
+                "Extra Author",
+                "text_author",
+                "Otto Muller",
+                &json!({}),
+                1.0,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let after_new_q = state.db.get_default_ranking().unwrap();
+        assert_eq!(
+            after_new_q["query_ids"],
+            json!([q_author, q_plasticity, q_new])
+        );
 
         let _ = std::fs::remove_dir_all(&base_path);
     }

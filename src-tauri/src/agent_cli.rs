@@ -2,7 +2,7 @@ use crate::abstract_enricher::{
     count_entries_needing_enrichment, enrich_entries_missing_abstracts, EnricherEndpoints,
 };
 use crate::config_toml::{
-    apply_toml_import, export_to_toml_string, preview_toml_import, ImportApplyOptions,
+    apply_toml_import, export_to_toml_with_counts, preview_toml_import, ImportApplyOptions,
 };
 use crate::database::{Database, CURRENT_ENRICHER_VERSION};
 use crate::jev_client::{
@@ -163,6 +163,7 @@ impl AgentAPI {
         self.db.list_queries(false)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn upsert_query(
         &self,
         name: Option<&str>,
@@ -221,9 +222,201 @@ impl AgentAPI {
         search: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Value>, String> {
-        let entries = self.db.list_entries(status, feed_id, search)?;
+        self.list_entries_for_ranking(status, feed_id, search, None, limit)
+    }
+
+    pub fn list_entries_for_ranking(
+        &self,
+        status: &str,
+        feed_id: Option<i64>,
+        search: Option<&str>,
+        ranking: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<Value>, String> {
+        let def_rk = self.db.get_default_ranking()?;
+        let def_name = def_rk["name"].as_str().unwrap_or("Default Ranking");
+        let mut force_all = false;
+        let resolved_ranking_id = match ranking.map(|s| s.trim()).filter(|s| !s.is_empty()) {
+            None => None,
+            Some(r_str) if r_str.eq_ignore_ascii_case("default") => None,
+            Some(r_str) if r_str.eq_ignore_ascii_case("all") => {
+                force_all = true;
+                None
+            }
+            Some(r_str) => {
+                if let Ok(rid) = r_str.parse::<i64>() {
+                    Some(rid)
+                } else if r_str.eq_ignore_ascii_case(def_name) {
+                    None
+                } else if let Some(rk) = self.db.get_ranking_by_name(r_str)? {
+                    rk.get("id").and_then(|v| v.as_i64())
+                } else {
+                    return Err(format!("Ranking '{}' not found.", r_str));
+                }
+            }
+        };
+        let slice = feed_id.as_ref().map(std::slice::from_ref);
+        let entries = self.db.list_entries_with_ranking_opts(
+            status,
+            slice,
+            search,
+            resolved_ranking_id,
+            None,
+            force_all,
+        )?;
         let cap = limit.max(1);
         Ok(entries.into_iter().take(cap).collect())
+    }
+
+    pub fn get_default_ranking(&self) -> Result<Value, String> {
+        self.db.get_default_ranking()
+    }
+
+    pub fn list_rankings(&self) -> Result<Vec<Value>, String> {
+        self.db.list_rankings()
+    }
+
+    fn resolve_query_refs(&self, queries: &[String], ranking_label: &str) -> Result<Vec<i64>, String> {
+        let all_queries = self.db.list_queries(false)?;
+        let mut resolved_ids = Vec::new();
+        for q_ref in queries {
+            let trimmed = q_ref.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            if let Ok(qid) = trimmed.parse::<i64>() {
+                if all_queries
+                    .iter()
+                    .any(|q| q.get("id").and_then(|v| v.as_i64()) == Some(qid))
+                {
+                    resolved_ids.push(qid);
+                    continue;
+                }
+            }
+            if let Some(found) = all_queries.iter().find(|q| {
+                q.get("name")
+                    .and_then(|v| v.as_str())
+                    .map(|n| n.eq_ignore_ascii_case(trimmed))
+                    .unwrap_or(false)
+            }) {
+                if let Some(qid) = found.get("id").and_then(|v| v.as_i64()) {
+                    resolved_ids.push(qid);
+                    continue;
+                }
+            }
+            return Err(format!(
+                "Query '{}' not found when configuring ranking '{}'.",
+                trimmed, ranking_label
+            ));
+        }
+        Ok(resolved_ids)
+    }
+
+    pub fn upsert_ranking(
+        &self,
+        name: &str,
+        queries: &[String],
+        ranking_id: Option<i64>,
+    ) -> Result<Value, String> {
+        let resolved_ids = self.resolve_query_refs(queries, name)?;
+        let rk = self
+            .db
+            .upsert_ranking(Some(name), Some(&resolved_ids), ranking_id)?;
+        Ok(json!({ "ranking": rk }))
+    }
+
+    pub fn set_ranking_cli(
+        &self,
+        is_default: bool,
+        ranking_id: Option<i64>,
+        name: Option<&str>,
+        new_name: Option<&str>,
+        queries: Option<&[String]>,
+        all_queries: bool,
+    ) -> Result<Value, String> {
+        let def_rk = self.db.get_default_ranking()?;
+        let def_name = def_rk["name"].as_str().unwrap_or("Default Ranking");
+        let label = new_name.or(name).unwrap_or(def_name);
+
+        let resolved_ids_opt = match queries {
+            Some(qs) => Some(self.resolve_query_refs(qs, label)?),
+            None => None,
+        };
+
+        let targets_default = is_default
+            || (ranking_id.is_none()
+                && name
+                    .map(|n| n.trim().eq_ignore_ascii_case(def_name))
+                    .unwrap_or(false));
+
+        if targets_default {
+            let target_name = new_name.or(name);
+            let use_all = if all_queries {
+                Some(true)
+            } else if resolved_ids_opt.is_some() {
+                Some(false)
+            } else {
+                None
+            };
+            let rk = self
+                .db
+                .update_default_ranking(target_name, resolved_ids_opt.as_deref(), use_all)?;
+            return Ok(json!({ "ranking": rk, "default_ranking": rk }));
+        }
+
+        let mut target_id = ranking_id;
+        if target_id.is_none() {
+            if let Some(n) = name {
+                if let Some(ex) = self.db.get_ranking_by_name(n)? {
+                    target_id = ex.get("id").and_then(|v| v.as_i64());
+                }
+            }
+        }
+        let final_qids = if all_queries {
+            let all_qs = self.db.list_queries(false)?;
+            Some(
+                all_qs
+                    .iter()
+                    .filter_map(|q| q.get("id").and_then(|v| v.as_i64()))
+                    .collect::<Vec<i64>>(),
+            )
+        } else {
+            resolved_ids_opt
+        };
+        let effective_name = new_name.or(name);
+        let rk = self
+            .db
+            .upsert_ranking(effective_name, final_qids.as_deref(), target_id)?;
+        Ok(json!({ "ranking": rk }))
+    }
+
+    pub fn remove_ranking(
+        &self,
+        ranking_id: Option<i64>,
+        name: Option<&str>,
+    ) -> Result<Value, String> {
+        if let Some(rid) = ranking_id {
+            let deleted = self.db.delete_ranking(rid)?;
+            return Ok(json!({ "deleted": deleted, "ranking_id": rid }));
+        }
+        if let Some(n) = name {
+            let trimmed = n.trim();
+            if !trimmed.is_empty() {
+                let def_rk = self.db.get_default_ranking()?;
+                let def_name = def_rk["name"].as_str().unwrap_or("Default Ranking");
+                if trimmed.eq_ignore_ascii_case("default") || trimmed.eq_ignore_ascii_case(def_name)
+                {
+                    let promoted = self.db.delete_default_ranking_promote_next()?;
+                    return Ok(json!({
+                        "deleted": true,
+                        "promoted_default_ranking": promoted,
+                    }));
+                }
+                let deleted = self.db.delete_ranking_by_name(trimmed)?;
+                return Ok(json!({ "deleted": deleted, "name": trimmed }));
+            }
+        }
+        Err("Provide either --id or --name to remove a ranking.".to_string())
     }
 
     pub fn reset_all_entries(&self) -> Result<Value, String> {
@@ -290,8 +483,8 @@ impl AgentAPI {
 
 #[derive(Parser, Debug)]
 #[command(
-    name = "smart-rss",
-    about = "SmartRSSReader Agent CLI — Manage RSS feeds, Jev queries, TOML configs, and ranked entries"
+    name = "rss-dr4s",
+    about = "RSS-DecisionRanking4Science Agent CLI — Manage RSS feeds, Decision & Text queries, TOML configs, and ranked entries"
 )]
 pub struct CliArgs {
     #[arg(long = "data-dir")]
@@ -308,12 +501,17 @@ pub enum CliResource {
         #[command(subcommand)]
         action: FeedsAction,
     },
-    /// List, create/update, re-weight, or remove Jev queries
+    /// List, create/update, re-weight, or remove Decision & Text queries
     Queries {
         #[command(subcommand)]
         action: QueriesAction,
     },
-    /// Export or import RSS feeds (including tags) and Jev filter rules as human-readable TOML
+    /// List, create/update, or remove custom multi-ranking tabs (subsets of queries)
+    Rankings {
+        #[command(subcommand)]
+        action: RankingsAction,
+    },
+    /// Export or import RSS feeds (including tags), filter rules, and rankings as human-readable TOML
     Config {
         #[command(subcommand)]
         action: ConfigAction,
@@ -328,7 +526,7 @@ pub enum CliResource {
         #[command(subcommand)]
         action: WorkspaceAction,
     },
-    /// List or configure Jev provider API URL and model name
+    /// List or configure Decision-Model provider API URL and model name
     Providers {
         #[command(subcommand)]
         action: ProvidersAction,
@@ -417,17 +615,52 @@ pub enum QueriesAction {
 }
 
 #[derive(Subcommand, Debug)]
+pub enum RankingsAction {
+    /// List the primary/default ranking and all custom multi-ranking tabs as JSON
+    List,
+    /// Create or update a ranking tab (including --default for the primary ranking)
+    Set {
+        /// Target the primary/default ranking tab
+        #[arg(long)]
+        default: bool,
+        #[arg(long)]
+        id: Option<i64>,
+        #[arg(long)]
+        name: Option<String>,
+        /// Optional new name when renaming an existing ranking tab
+        #[arg(long = "new-name", alias = "rename")]
+        new_name: Option<String>,
+        #[arg(long, alias = "rules", num_args = 0..)]
+        queries: Option<Vec<String>>,
+        /// Include all queries (auto-includes future queries on the primary ranking)
+        #[arg(long = "all-queries")]
+        all_queries: bool,
+    },
+    /// Reset the primary/default ranking back to "Default Ranking" with all queries
+    ResetDefault,
+    /// Remove a ranking tab by --id, --name, or --default (promotes next tab when removing primary)
+    Remove {
+        #[arg(long)]
+        default: bool,
+        #[arg(long)]
+        id: Option<i64>,
+        #[arg(long)]
+        name: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Debug)]
 pub enum ConfigAction {
-    /// Export RSS feeds (with name, category, tags) and Jev filter rules to a human-readable TOML file
+    /// Export RSS feeds (with name, category, tags), filter rules, and rankings to a human-readable TOML file
     Export {
-        /// Output TOML file path (defaults to <data_dir>/smart_rss_config.toml)
+        /// Output TOML file path (defaults to <data_dir>/rss_ranking_config.toml)
         #[arg(long, short = 'o', alias = "output")]
         file: Option<PathBuf>,
         /// Print raw TOML directly to stdout instead of writing a file
         #[arg(long)]
         stdout: bool,
     },
-    /// Import RSS feeds and Jev filter rules from a TOML file with conflict detection
+    /// Import RSS feeds, filter rules, and rankings from a TOML file with conflict detection
     Import {
         /// Path to the TOML configuration file
         #[arg(long, short = 'i', alias = "input")]
@@ -444,6 +677,9 @@ pub enum ConfigAction {
         /// Specific conflicting filter rule names to override (case-insensitive)
         #[arg(long = "override-rules", num_args = 1..)]
         override_rules: Vec<String>,
+        /// Specific conflicting ranking names to override (case-insensitive)
+        #[arg(long = "override-rankings", num_args = 1..)]
+        override_rankings: Vec<String>,
     },
 }
 
@@ -457,6 +693,9 @@ pub enum EntriesAction {
         feed_id: Option<i64>,
         #[arg(long)]
         search: Option<String>,
+        /// Optional custom ranking name or ID (defaults to global 'all' ranking)
+        #[arg(long)]
+        ranking: Option<String>,
         #[arg(long, default_value_t = 10)]
         limit: usize,
     },
@@ -623,14 +862,48 @@ pub async fn execute_cli_resource(
             }
             QueriesAction::Remove { id, name } => api.remove_query(id, name.as_deref()),
         },
+        CliResource::Rankings { action } => match action {
+            RankingsAction::List => Ok(json!({
+                "default_ranking": api.get_default_ranking()?,
+                "rankings": api.list_rankings()?,
+            })),
+            RankingsAction::Set {
+                default,
+                id,
+                name,
+                new_name,
+                queries,
+                all_queries,
+            } => api.set_ranking_cli(
+                default,
+                id,
+                name.as_deref(),
+                new_name.as_deref(),
+                queries.as_deref(),
+                all_queries,
+            ),
+            RankingsAction::ResetDefault => {
+                let rk = api.db.reset_default_ranking()?;
+                Ok(json!({ "ranking": rk, "default_ranking": rk }))
+            }
+            RankingsAction::Remove { default, id, name } => {
+                if default {
+                    api.remove_ranking(None, Some("default"))
+                } else {
+                    api.remove_ranking(id, name.as_deref())
+                }
+            }
+        },
         CliResource::Config { action } => match action {
             ConfigAction::Export { file, stdout } => {
-                let (toml_text, feeds_count, rules_count) = export_to_toml_string(&api.db)?;
+                let (toml_text, feeds_count, rules_count, rankings_count) =
+                    export_to_toml_with_counts(&api.db)?;
                 if stdout {
                     return Ok(json!({
                         "__raw_stdout__": toml_text,
                         "feeds_count": feeds_count,
                         "rules_count": rules_count,
+                        "rankings_count": rankings_count,
                     }));
                 }
                 let target_path = match file {
@@ -638,7 +911,7 @@ pub async fn execute_cli_resource(
                     None => api
                         .workspace
                         .get_data_dir()
-                        .join("smart_rss_config.toml"),
+                        .join("rss_ranking_config.toml"),
                 };
                 if let Some(parent) = target_path.parent() {
                     if !parent.as_os_str().is_empty() {
@@ -654,6 +927,7 @@ pub async fn execute_cli_resource(
                     "path": target_path.to_string_lossy(),
                     "feeds_count": feeds_count,
                     "rules_count": rules_count,
+                    "rankings_count": rankings_count,
                 }))
             }
             ConfigAction::Import {
@@ -662,6 +936,7 @@ pub async fn execute_cli_resource(
                 on_conflict,
                 override_feeds,
                 override_rules,
+                override_rankings,
             } => {
                 let resolved_path = expand_tilde(&file.to_string_lossy());
                 let raw_toml = std::fs::read_to_string(&resolved_path).map_err(|e| {
@@ -701,6 +976,11 @@ pub async fn execute_cli_resource(
                         .map(|s| s.trim().to_lowercase())
                         .filter(|s| !s.is_empty())
                         .collect(),
+                    override_ranking_names: override_rankings
+                        .iter()
+                        .map(|s| s.trim().to_lowercase())
+                        .filter(|s| !s.is_empty())
+                        .collect(),
                 };
 
                 if preview.has_conflicts {
@@ -719,12 +999,14 @@ pub async fn execute_cli_resource(
                         }
                         "ask" => {
                             let has_explicit_overrides = !opts.override_feed_urls.is_empty()
-                                || !opts.override_rule_names.is_empty();
+                                || !opts.override_rule_names.is_empty()
+                                || !opts.override_ranking_names.is_empty();
                             if !has_explicit_overrides {
                                 if io::stdin().is_terminal() {
                                     let mut override_all = false;
                                     let mut chosen_feeds = HashSet::new();
                                     let mut chosen_rules = HashSet::new();
+                                    let mut chosen_rankings = HashSet::new();
 
                                     for fc in &preview.conflicting_feeds {
                                         if override_all {
@@ -794,15 +1076,48 @@ pub async fn execute_cli_resource(
                                         }
                                     }
 
+                                    for rkc in &preview.conflicting_rankings {
+                                        if override_all {
+                                            break;
+                                        }
+                                        let label = format!("Ranking Tab '{}'", rkc.incoming.name);
+                                        let existing_rules = rkc
+                                            .existing
+                                            .get("rules")
+                                            .cloned()
+                                            .unwrap_or_else(|| json!([]));
+                                        let details = format!(
+                                            "Existing rules: {}  -->  Incoming rules: {:?}",
+                                            existing_rules, rkc.incoming.rules
+                                        );
+                                        match prompt_conflict_tty(&label, &details)? {
+                                            PromptChoice::Yes => {
+                                                chosen_rankings.insert(rkc.key.clone());
+                                            }
+                                            PromptChoice::No => {}
+                                            PromptChoice::All => {
+                                                override_all = true;
+                                            }
+                                            PromptChoice::Cancel => {
+                                                return Ok(json!({
+                                                    "status": "cancelled",
+                                                    "applied": false,
+                                                    "message": "Import cancelled by user. No changes were made.",
+                                                }));
+                                            }
+                                        }
+                                    }
+
                                     opts.override_all = override_all;
                                     opts.override_feed_urls = chosen_feeds;
                                     opts.override_rule_names = chosen_rules;
+                                    opts.override_ranking_names = chosen_rankings;
                                 } else {
                                     return Ok(json!({
                                         "status": "conflicts_detected",
                                         "applied": false,
                                         "path": resolved_path.to_string_lossy(),
-                                        "message": "Existing feeds or filter rules conflict with the TOML file. Ask the user whether to override (Yes/No per item, Override All, or Cancel), then re-run with --on-conflict override-all, --on-conflict skip-existing, or --override-feeds / --override-rules.",
+                                        "message": "Existing feeds, filter rules, or ranking tabs conflict with the TOML file. Ask the user whether to override (Yes/No per item, Override All, or Cancel), then re-run with --on-conflict override-all, --on-conflict skip-existing, or --override-feeds / --override-rules / --override-rankings.",
                                         "preview": preview,
                                     }));
                                 }
@@ -828,9 +1143,16 @@ pub async fn execute_cli_resource(
                 status,
                 feed_id,
                 search,
+                ranking,
                 limit,
             } => {
-                let entries = api.list_entries(&status, feed_id, search.as_deref(), limit)?;
+                let entries = api.list_entries_for_ranking(
+                    &status,
+                    feed_id,
+                    search.as_deref(),
+                    ranking.as_deref(),
+                    limit,
+                )?;
                 let counts = api.db.get_counts()?;
                 Ok(json!({
                     "entries": entries,

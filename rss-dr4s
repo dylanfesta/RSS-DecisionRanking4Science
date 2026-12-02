@@ -1,9 +1,9 @@
 #!/usr/bin/env sh
-# SmartRSSReader (Tauri) — Local Agent CLI Wrapper
+# RSS-DecisionRanking4Science (Tauri) — Local Agent CLI Wrapper
 set -e
 SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
-RELEASE_BIN="$SCRIPT_DIR/src-tauri/target/release/smart-rss-reader"
-DEBUG_BIN="$SCRIPT_DIR/src-tauri/target/debug/smart-rss-reader"
+RELEASE_BIN="$SCRIPT_DIR/src-tauri/target/release/rss-decisionranking4science"
+DEBUG_BIN="$SCRIPT_DIR/src-tauri/target/debug/rss-decisionranking4science"
 
 if [ -x "$RELEASE_BIN" ]; then
   exec "$RELEASE_BIN" "$@"

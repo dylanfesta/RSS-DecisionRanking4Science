@@ -1,8 +1,8 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "SmartRSSReader",
-  "version": "0.1.0-7",
-  "identifier": "com.smartrssreader.app",
+  "productName": "RSS-DecisionRanking4Science",
+  "version": "0.2.0-1",
+  "identifier": "com.rssdecisionranking4science.app",
   "build": {
     "frontendDist": "../src"
   },
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "SmartRSSReader — Scientific RSS and Jev Relevance Ranker",
+        "title": "RSS-DecisionRanking4Science — Scientific RSS & Decision-Model Relevance Ranker",
         "width": 1400,
         "height": 920,
         "minWidth": 900,

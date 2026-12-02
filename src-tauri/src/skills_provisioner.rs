@@ -6,8 +6,10 @@ use std::sync::{Arc, RwLock};
 const EMBEDDED_AGENTS_MD: &str = include_str!("../../AGENTS.md");
 const EMBEDDED_MANAGE_FEEDS_SKILL: &str =
     include_str!("../../.agents/skills/manage-rss-feeds/SKILL.md");
+const EMBEDDED_MANAGE_TEXT_QUERIES_SKILL: &str =
+    include_str!("../../.agents/skills/manage-text-queries/SKILL.md");
 const EMBEDDED_MANAGE_QUERIES_SKILL: &str =
-    include_str!("../../.agents/skills/manage-jev-queries/SKILL.md");
+    include_str!("../../.agents/skills/manage-decision-queries/SKILL.md");
 const EMBEDDED_IMPORT_EXPORT_SKILL: &str =
     include_str!("../../.agents/skills/import-export-config/SKILL.md");
 
@@ -22,14 +24,14 @@ impl WorkspaceManager {
     pub fn new(cli_override: Option<PathBuf>) -> Self {
         let config_dir = dirs::config_dir()
             .unwrap_or_else(|| PathBuf::from("."))
-            .join("smart-rss-reader");
+            .join("rss-decisionranking4science");
         let config_file = config_dir.join("workspace.json");
 
         let mut first_run = !config_file.exists();
 
         let resolved_dir = if let Some(ov) = cli_override {
             expand_tilde(&ov.to_string_lossy())
-        } else if let Ok(env_dir) = std::env::var("SMART_RSS_DATA_DIR") {
+        } else if let Ok(env_dir) = std::env::var("RSS_DR4S_DATA_DIR") {
             if !env_dir.trim().is_empty() {
                 expand_tilde(env_dir.trim())
             } else {
@@ -72,7 +74,7 @@ impl WorkspaceManager {
     }
 
     pub fn get_db_path(&self) -> PathBuf {
-        self.get_data_dir().join("smart_rss.db")
+        self.get_data_dir().join("rss_ranking.db")
     }
 
     pub fn get_secrets_path(&self) -> PathBuf {
@@ -110,9 +112,9 @@ impl WorkspaceManager {
 
         let old_dir = self.get_data_dir();
         if old_dir != new_dir {
-            // If new_dir does not have smart_rss.db or secrets.enc yet, copy existing ones over so data isn't lost
-            let old_db = old_dir.join("smart_rss.db");
-            let new_db = new_dir.join("smart_rss.db");
+            // If new_dir does not have rss_ranking.db or secrets.enc yet, copy existing ones over so data isn't lost
+            let old_db = old_dir.join("rss_ranking.db");
+            let new_db = new_dir.join("rss_ranking.db");
             if old_db.exists() && !new_db.exists() {
                 let _ = std::fs::copy(&old_db, &new_db);
             }
@@ -140,12 +142,21 @@ impl WorkspaceManager {
             .map_err(|e| format!("Failed to create workspace folder '{}': {}", dir.display(), e))?;
 
         let feeds_skill_dir = dir.join(".agents").join("skills").join("manage-rss-feeds");
-        let queries_skill_dir = dir.join(".agents").join("skills").join("manage-jev-queries");
+        let text_queries_skill_dir = dir
+            .join(".agents")
+            .join("skills")
+            .join("manage-text-queries");
+        let queries_skill_dir = dir
+            .join(".agents")
+            .join("skills")
+            .join("manage-decision-queries");
         let import_export_skill_dir = dir
             .join(".agents")
             .join("skills")
             .join("import-export-config");
         std::fs::create_dir_all(&feeds_skill_dir)
+            .map_err(|e| format!("Failed to create skill dir: {}", e))?;
+        std::fs::create_dir_all(&text_queries_skill_dir)
             .map_err(|e| format!("Failed to create skill dir: {}", e))?;
         std::fs::create_dir_all(&queries_skill_dir)
             .map_err(|e| format!("Failed to create skill dir: {}", e))?;
@@ -166,31 +177,36 @@ impl WorkspaceManager {
         )
         .map_err(|e| format!("Failed to write manage-rss-feeds/SKILL.md: {}", e))?;
         std::fs::write(
+            text_queries_skill_dir.join("SKILL.md"),
+            EMBEDDED_MANAGE_TEXT_QUERIES_SKILL,
+        )
+        .map_err(|e| format!("Failed to write manage-text-queries/SKILL.md: {}", e))?;
+        std::fs::write(
             queries_skill_dir.join("SKILL.md"),
             EMBEDDED_MANAGE_QUERIES_SKILL,
         )
-        .map_err(|e| format!("Failed to write manage-jev-queries/SKILL.md: {}", e))?;
+        .map_err(|e| format!("Failed to write manage-decision-queries/SKILL.md: {}", e))?;
         std::fs::write(
             import_export_skill_dir.join("SKILL.md"),
             EMBEDDED_IMPORT_EXPORT_SKILL,
         )
         .map_err(|e| format!("Failed to write import-export-config/SKILL.md: {}", e))?;
 
-        // Write local CLI wrapper scripts (`./smart-rss` and `smart-rss.cmd`)
+        // Write local CLI wrapper scripts (`./rss-dr4s` and `rss-dr4s.cmd`)
         let exe_path = std::env::current_exe()
-            .unwrap_or_else(|_| PathBuf::from("smart-rss-reader"))
+            .unwrap_or_else(|_| PathBuf::from("rss-decisionranking4science"))
             .to_string_lossy()
             .to_string();
         let data_dir_str = dir.to_string_lossy().to_string();
 
         let sh_script = format!(
-            "#!/usr/bin/env sh\n# Auto-generated by Smart RSS Reader (Tauri)\n# Invokes the local Smart RSS Reader agent CLI against this Data & AI Skills Folder.\nAPP_BIN=\"{exe}\"\nDATA_DIR=\"{data}\"\nif [ -x \"$APP_BIN\" ]; then\n  exec \"$APP_BIN\" --data-dir \"$DATA_DIR\" \"$@\"\nelse\n  exec smart-rss-reader --data-dir \"$DATA_DIR\" \"$@\"\nfi\n",
+            "#!/usr/bin/env sh\n# Auto-generated by RSS-DecisionRanking4Science\n# Invokes the local RSS-DecisionRanking4Science agent CLI against this Data & AI Skills Folder.\nAPP_BIN=\"{exe}\"\nDATA_DIR=\"{data}\"\nif [ -x \"$APP_BIN\" ]; then\n  exec \"$APP_BIN\" --data-dir \"$DATA_DIR\" \"$@\"\nelse\n  exec rss-decisionranking4science --data-dir \"$DATA_DIR\" \"$@\"\nfi\n",
             exe = exe_path,
             data = data_dir_str
         );
-        let sh_path = dir.join("smart-rss");
+        let sh_path = dir.join("rss-dr4s");
         std::fs::write(&sh_path, sh_script)
-            .map_err(|e| format!("Failed to write smart-rss wrapper: {}", e))?;
+            .map_err(|e| format!("Failed to write rss-dr4s wrapper: {}", e))?;
 
         #[cfg(unix)]
         {
@@ -203,13 +219,13 @@ impl WorkspaceManager {
         }
 
         let cmd_script = format!(
-            "@echo off\r\nREM Auto-generated by Smart RSS Reader (Tauri)\r\nSET \"APP_BIN={exe}\"\r\nSET \"DATA_DIR={data}\"\r\nIF EXIST \"%APP_BIN%\" (\r\n  \"%APP_BIN%\" --data-dir \"%DATA_DIR%\" %*\r\n) ELSE (\r\n  smart-rss-reader --data-dir \"%DATA_DIR%\" %*\r\n)\r\n",
+            "@echo off\r\nREM Auto-generated by RSS-DecisionRanking4Science\r\nSET \"APP_BIN={exe}\"\r\nSET \"DATA_DIR={data}\"\r\nIF EXIST \"%APP_BIN%\" (\r\n  \"%APP_BIN%\" --data-dir \"%DATA_DIR%\" %*\r\n) ELSE (\r\n  rss-decisionranking4science --data-dir \"%DATA_DIR%\" %*\r\n)\r\n",
             exe = exe_path,
             data = data_dir_str
         );
-        let cmd_path = dir.join("smart-rss.cmd");
+        let cmd_path = dir.join("rss-dr4s.cmd");
         std::fs::write(&cmd_path, cmd_script)
-            .map_err(|e| format!("Failed to write smart-rss.cmd wrapper: {}", e))?;
+            .map_err(|e| format!("Failed to write rss-dr4s.cmd wrapper: {}", e))?;
 
         Ok(self.get_status())
     }
@@ -217,14 +233,15 @@ impl WorkspaceManager {
     pub fn get_status(&self) -> Value {
         let dir = self.get_data_dir();
         let tracked = [
-            "smart_rss.db",
+            "rss_ranking.db",
             "secrets.enc",
-            "smart-rss",
+            "rss-dr4s",
             "AGENTS.md",
             "GEMINI.md",
             "CLAUDE.md",
             ".agents/skills/manage-rss-feeds/SKILL.md",
-            ".agents/skills/manage-jev-queries/SKILL.md",
+            ".agents/skills/manage-text-queries/SKILL.md",
+            ".agents/skills/manage-decision-queries/SKILL.md",
             ".agents/skills/import-export-config/SKILL.md",
         ];
 
@@ -250,7 +267,7 @@ impl WorkspaceManager {
             "version_backups": backups,
             "db_path": self.get_db_path().to_string_lossy(),
             "secrets_path": self.get_secrets_path().to_string_lossy(),
-            "cli_wrapper_path": dir.join("smart-rss").to_string_lossy(),
+            "cli_wrapper_path": dir.join("rss-dr4s").to_string_lossy(),
             "is_first_run": first_run,
             "provisioned_files": files,
         })
@@ -289,5 +306,5 @@ fn load_or_default_data_dir(config_file: &Path, first_run: &mut bool) -> PathBuf
     *first_run = true;
     dirs::home_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("SmartRSSReader")
+        .join("RSS-DecisionRanking4Science")
 }

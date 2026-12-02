@@ -1,9 +1,9 @@
 {
-  "name": "smart-rss-reader-tauri",
+  "name": "rss-decisionranking4science",
   "private": true,
-  "version": "0.1.0-alpha.7",
+  "version": "0.2.0-alpha.1",
   "license": "CC0-1.0",
-  "description": "Multi-platform Tauri v2 Scientific RSS Reader & OpenRouter TypeSafe Jev Relevance Ranker",
+  "description": "Multi-platform Tauri v2 Scientific RSS Reader & Decision-Model Relevance Ranker",
   "scripts": {
     "tauri": "tauri",
     "dev": "tauri dev",

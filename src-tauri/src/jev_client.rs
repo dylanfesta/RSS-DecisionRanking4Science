@@ -1116,8 +1116,8 @@ pub async fn call_jev_decisions_with_client(
     // Attach OpenRouter identification headers only for OpenRouter so strict gateways never reject unknown headers
     if endpoint.contains("openrouter.ai") {
         req = req
-            .header("HTTP-Referer", "http://127.0.0.1:8765")
-            .header("X-Title", "SmartRSSReader");
+            .header("HTTP-Referer", "https://github.com/dylanfesta/RSS-DecisionRanking4Science")
+            .header("X-Title", "RSS-DecisionRanking4Science");
     }
 
     if !api_key.trim().is_empty() {
@@ -1177,7 +1177,7 @@ pub async fn call_jev_decisions_with_client(
     if is_model_err {
         for models_url in derive_models_urls(provider_cfg) {
             let live_models = discover_decision_models_at(
-                &client,
+                client,
                 &models_url,
                 if api_key.trim().is_empty() {
                     None
@@ -1220,9 +1220,12 @@ pub async fn evaluate_entry_queries_with_client(
     let active_queries: Vec<&Value> = queries
         .iter()
         .filter(|q| {
-            q.get("enabled")
+            let is_en = q
+                .get("enabled")
                 .and_then(|v| v.as_bool().or_else(|| v.as_i64().map(|n| n != 0)))
-                .unwrap_or(true)
+                .unwrap_or(true);
+            let qt = q.get("query_type").and_then(|v| v.as_str()).unwrap_or("");
+            is_en && matches!(qt, "noul" | "score")
         })
         .collect();
     if active_queries.is_empty() {
