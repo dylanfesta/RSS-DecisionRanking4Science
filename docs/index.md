@@ -4,9 +4,7 @@
 
 This started as a small app I made for myself, and it slowly expanded into the current version as I added more features and ideas.
 
-The problem: each week, hundreds of new papers pop up in a constant deluge. Keeping up with the literature is next to impossible.
-
-There are plenty of excellent platforms built around article recommendation (likely more powerful than what I propose here), but they are paywalled, and their algorithms are often opaque and difficult to steer.
+**The problem:** each week, hundreds of new papers pop up in a constant deluge. Keeping up with the literature is next to impossible. There are plenty of excellent platforms built around article recommendation (likely more powerful than what I propose here), but they are paywalled, and their algorithms are often opaque and difficult to steer.
 
 What if you could write your own recommendation and ranking algorithms, run them (almost) for free, and see the outcome in full transparency?
 
@@ -44,17 +42,16 @@ flowchart LR
 
 ---
 
-## Possible FAQs
+## FAQs
 
 ### Is this a general-purpose RSS reader?
 
-Definitely not! I tested it *only* on RSS feeds from scientific journals, with specific fields such as author, abstract, and DOI.
-
-There are many excellent free and open-source RSS readers with text-based filters. For example, I use [NotQuiteRSS](https://github.com/birdie-github/notquiterss).
+Definitely not! I tested it *only* on RSS feeds from scientific journals, with specific fields such as author, abstract, and DOI. There are many excellent free and open-source RSS readers with text-based filters. For example, I use [NotQuiteRSS](https://github.com/birdie-github/notquiterss).
 
 ### I really like the current list of papers that popped up—can I save it permanently?
 
-No. This app is intended as a way to discover fresh new papers on a daily or weekly basis. I suggest saving and organizing the papers of interest in a citation manager like Zotero. **Archived papers are automatically deleted after 30 days.**
+No. This app is intended as a way to discover fresh new papers on a daily or weekly basis. I suggest saving and organizing the papers of interest in a citation manager like Zotero.  
+**Archived papers are automatically deleted after 30 days.**
 
 ### Can I use this app for literature search?
 

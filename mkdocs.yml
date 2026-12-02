@@ -4,6 +4,8 @@ site_url: https://dylanfesta.github.io/RSS-DecisionRanking4Science/
 repo_url: https://github.com/dylanfesta/RSS-DecisionRanking4Science
 repo_name: dylanfesta/RSS-DecisionRanking4Science
 edit_uri: edit/main/docs/
+exclude_docs: |
+  requirements.txt
 
 theme:
   name: material
