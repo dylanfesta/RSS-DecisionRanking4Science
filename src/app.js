@@ -55,6 +55,7 @@ const state = {
   rankings: [],
   activeRankingId: "default",
   rankingSubsetExpanded: true,
+  showAllScores: true,
   renamingRankingId: null,
   allActiveEntries: [],
   activeEntries: [],
@@ -398,35 +399,30 @@ async function loadWorkspaceInfo() {
 }
 
 function initAiInfoFrame() {
-  const details = document.getElementById("ai-skills-info-frame");
+  const frame = document.getElementById("ai-skills-info-frame");
   const toggleBtn = document.getElementById("btn-toggle-ai-info");
   const closeBtn = document.getElementById("btn-close-info-frame");
-  if (!details || !toggleBtn) return;
+  const closeBtnTop = document.getElementById("btn-close-info-frame-top");
+  if (!frame || !toggleBtn) return;
 
-  // On first launch (or installation), automatically expand the Info / AI Skills frame
-  const onboardingSeen = localStorage.getItem("rss_dr4s_onboarding_seen");
-  if (!onboardingSeen) {
-    details.open = true;
-    localStorage.setItem("rss_dr4s_onboarding_seen", "1");
+  function setFrameOpen(isOpen) {
+    frame.classList.toggle("hidden", !isOpen);
+    toggleBtn.setAttribute("aria-expanded", isOpen ? "true" : "false");
   }
 
-  function syncExpandedState() {
-    toggleBtn.setAttribute("aria-expanded", details.open ? "true" : "false");
-  }
-  syncExpandedState();
-
-  details.addEventListener("toggle", syncExpandedState);
+  // Hidden by default; only appears when the header "AI Skills & Info" button is pressed
+  setFrameOpen(false);
 
   toggleBtn.addEventListener("click", () => {
-    details.open = !details.open;
-    syncExpandedState();
+    const isCurrentlyOpen = !frame.classList.contains("hidden");
+    setFrameOpen(!isCurrentlyOpen);
   });
 
   if (closeBtn) {
-    closeBtn.addEventListener("click", () => {
-      details.open = false;
-      syncExpandedState();
-    });
+    closeBtn.addEventListener("click", () => setFrameOpen(false));
+  }
+  if (closeBtnTop) {
+    closeBtnTop.addEventListener("click", () => setFrameOpen(false));
   }
 
   // Copy Folder Path
@@ -1488,9 +1484,12 @@ function renderEntryCard(entry, isArchived = false) {
   else if (entry.is_scored && pct >= 40) badgeTier = "med";
 
   const scores = entry.query_scores || [];
+  const hasBreakdown = Boolean(entry.is_scored && scores.length > 0);
+  const scoresOpen = Boolean(state.showAllScores);
+  let unscoredNoticeHtml = "";
   let breakdownHtml = "";
 
-  if (!entry.is_scored || scores.length === 0) {
+  if (!hasBreakdown) {
     const activeRk = !isArchived ? getActiveRanking() : null;
     let emptyLabel = "Not yet evaluated";
     if (activeRk && Array.isArray(activeRk.query_ids) && activeRk.query_ids.length === 0) {
@@ -1498,7 +1497,7 @@ function renderEntryCard(entry, isArchived = false) {
     } else if (activeRk && Array.isArray(entry.all_query_scores) && entry.all_query_scores.length > 0) {
       emptyLabel = "Not yet evaluated on the queries selected in this ranking tab";
     }
-    breakdownHtml = `
+    unscoredNoticeHtml = `
       <div class="query-pills-row">
         <span class="query-score-pill"><em>${escapeHtml(emptyLabel)}</em></span>
       </div>
@@ -1599,7 +1598,7 @@ function renderEntryCard(entry, isArchived = false) {
       .join("");
 
     breakdownHtml = `
-      <div class="jev-breakdown-wrap">
+      <div class="jev-breakdown-wrap${scoresOpen ? "" : " hidden"}">
         <table class="jev-breakdown-table">
           <thead>
             <tr>
@@ -1618,14 +1617,30 @@ function renderEntryCard(entry, isArchived = false) {
   }
 
   const actionBtn = isArchived
-    ? `<button type="button" class="btn btn-sm btn-secondary btn-unarchive-entry" data-id="${entry.id}">↩ Unarchive</button>`
-    : `<button type="button" class="btn btn-sm btn-outline btn-archive-entry" data-id="${entry.id}">📥 Archive</button>`;
+    ? `<button type="button" class="btn btn-secondary entry-rail-action btn-unarchive-entry" data-id="${entry.id}" title="Restore this paper to Active Ranking">
+        <svg class="entry-footer-icon" aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="9 14 4 9 9 4"></polyline>
+          <path d="M20 20v-7a4 4 0 0 0-4-4H4"></path>
+        </svg>
+        <span>Unarchive</span>
+      </button>`
+    : `<button type="button" class="btn btn-outline entry-rail-action btn-archive-entry" data-id="${entry.id}" title="Move this paper to Archive">
+        <svg class="entry-footer-icon" aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+          <polyline points="21 8 21 21 3 21 3 8"></polyline>
+          <rect x="1" y="3" width="22" height="5"></rect>
+          <line x1="10" y1="12" x2="14" y2="12"></line>
+        </svg>
+        <span>Archive</span>
+      </button>`;
 
   return `
     <article class="entry-card" data-entry-id="${entry.id}">
-      <div class="score-badge-col ${badgeTier}" title="Weighted sum: ${rawScore.toFixed(2)} / ${maxScore.toFixed(2)}">
-        <div class="score-pct">${entry.is_scored ? `${pct.toFixed(1)}%` : "—"}</div>
-        <div class="score-raw">${entry.is_scored ? `${rawScore.toFixed(2)} / ${maxScore.toFixed(2)}` : "Unscored"}</div>
+      <div class="entry-left-rail">
+        <div class="score-badge-col ${badgeTier}" title="Weighted sum: ${rawScore.toFixed(2)} / ${maxScore.toFixed(2)}">
+          <div class="score-pct">${entry.is_scored ? `${pct.toFixed(1)}%` : "—"}</div>
+          <div class="score-raw">${entry.is_scored ? `${rawScore.toFixed(2)} / ${maxScore.toFixed(2)}` : "Unscored"}</div>
+        </div>
+        ${actionBtn}
       </div>
 
       <div class="entry-main">
@@ -1644,12 +1659,33 @@ function renderEntryCard(entry, isArchived = false) {
 
         ${entry.authors ? `<div class="entry-authors">${escapeHtml(entry.authors)}</div>` : ""}
 
-        ${breakdownHtml}
+        ${unscoredNoticeHtml}
 
         ${
-          entry.summary || entry.link
+          hasBreakdown || entry.summary || entry.link
             ? `
           <div class="entry-footer-bar">
+            ${
+              hasBreakdown
+                ? `<button type="button" class="btn btn-sm btn-outline entry-scores-toggle" aria-expanded="${scoresOpen ? "true" : "false"}">
+                    <svg class="entry-footer-icon" aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                      <line x1="4" y1="21" x2="4" y2="14"></line>
+                      <line x1="4" y1="10" x2="4" y2="3"></line>
+                      <line x1="12" y1="21" x2="12" y2="12"></line>
+                      <line x1="12" y1="8" x2="12" y2="3"></line>
+                      <line x1="20" y1="21" x2="20" y2="16"></line>
+                      <line x1="20" y1="12" x2="20" y2="3"></line>
+                      <line x1="1" y1="14" x2="7" y2="14"></line>
+                      <line x1="9" y1="8" x2="15" y2="8"></line>
+                      <line x1="17" y1="16" x2="23" y2="16"></line>
+                    </svg>
+                    <span class="entry-scores-toggle-label">${scoresOpen ? "Hide Scores" : "Show Scores"}</span>
+                    <svg class="entry-toggle-chevron" aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
+                      <polyline points="9 18 15 12 9 6"></polyline>
+                    </svg>
+                  </button>`
+                : ""
+            }
             ${
               entry.summary
                 ? `<button type="button" class="btn btn-sm btn-outline entry-abstract-toggle" aria-expanded="false">
@@ -1660,7 +1696,7 @@ function renderEntryCard(entry, isArchived = false) {
                       <line x1="16" y1="17" x2="8" y2="17"></line>
                       <polyline points="10 9 9 9 8 9"></polyline>
                     </svg>
-                    <span class="entry-abstract-toggle-label">Show Abstract / Summary</span>
+                    <span class="entry-abstract-toggle-label">Show Abstract</span>
                     <svg class="entry-abstract-chevron" aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round">
                       <polyline points="9 18 15 12 9 6"></polyline>
                     </svg>
@@ -1680,6 +1716,7 @@ function renderEntryCard(entry, isArchived = false) {
                 : ""
             }
           </div>
+          ${breakdownHtml}
           ${
             entry.summary
               ? `<div class="entry-abstract-text hidden">${escapeHtml(entry.summary)}</div>`
@@ -1691,7 +1728,6 @@ function renderEntryCard(entry, isArchived = false) {
       </div>
 
       <div class="entry-actions">
-        ${actionBtn}
         <button type="button" class="btn btn-xs btn-ghost btn-send-to-tester" data-id="${entry.id}" data-archived="${isArchived ? "1" : "0"}">
           🔬 Test Query
         </button>
@@ -2194,9 +2230,9 @@ function renderFeedPreviewHtml(previewData) {
           <div>
             <div>
               ${statusBadge}
-              <strong>${escapeHtml(item.title)}</strong>
+              <strong class="preview-entry-title">${escapeHtml(item.title)}</strong>
             </div>
-            <div class="muted-label">
+            <div class="muted-label preview-entry-authors">
               ${item.authors ? `${escapeHtml(item.authors)} · ` : ""}
               ${escapeHtml(item.published_at || "")}
             </div>
@@ -3159,36 +3195,115 @@ async function startTomlImportFlow(tomlText) {
   }
 }
 
-// --- Theme Toggle ---
+// --- Appearance & Fonts Settings ---
 
-function initThemeToggle() {
-  const btn = document.getElementById("btn-theme-toggle");
-  if (!btn) return;
+const APPEARANCE_STORAGE_KEYS = {
+  theme: "rss_dr4s_theme",
+  colorTheme: "rss_dr4s_color_theme",
+  paperFont: "rss_dr4s_paper_font",
+  paperFontSize: "rss_dr4s_paper_font_size",
+};
 
-  function applyTheme(theme) {
-    document.documentElement.setAttribute("data-theme", theme);
-    const meta = document.querySelector('meta[name="color-scheme"]');
-    if (meta) meta.content = theme === "light" ? "light" : "dark";
-    btn.textContent = theme === "dark" ? "🌙 Dark" : "☀️ Light";
+const APPEARANCE_VALID_VALUES = {
+  theme: new Set(["dark", "light"]),
+  colorTheme: new Set(["blue", "green", "dandelion", "salmon"]),
+  paperFont: new Set(["sans", "serif"]),
+  paperFontSize: new Set(["sm", "md", "lg", "xl"]),
+};
+
+const APPEARANCE_DEFAULTS = {
+  theme: "dark",
+  colorTheme: "blue",
+  paperFont: "sans",
+  paperFontSize: "md",
+};
+
+function sanitizeAppearanceValue(key, raw) {
+  return APPEARANCE_VALID_VALUES[key]?.has(raw) ? raw : APPEARANCE_DEFAULTS[key];
+}
+
+function initAppearanceSettings() {
+  const root = document.documentElement;
+  const metaColorScheme = document.querySelector('meta[name="color-scheme"]');
+
+  function syncRadioGroup(name, value) {
+    document.querySelectorAll(`input[name="${name}"]`).forEach((input) => {
+      input.checked = input.value === value;
+    });
   }
 
-  const initial = document.documentElement.getAttribute("data-theme") || "dark";
-  applyTheme(initial);
+  function applyAppearance(partial = {}) {
+    const theme = sanitizeAppearanceValue(
+      "theme",
+      partial.theme ?? root.getAttribute("data-theme")
+    );
+    const colorTheme = sanitizeAppearanceValue(
+      "colorTheme",
+      partial.colorTheme ?? root.getAttribute("data-color-theme")
+    );
+    const paperFont = sanitizeAppearanceValue(
+      "paperFont",
+      partial.paperFont ?? root.getAttribute("data-paper-font")
+    );
+    const paperFontSize = sanitizeAppearanceValue(
+      "paperFontSize",
+      partial.paperFontSize ?? root.getAttribute("data-paper-font-size")
+    );
 
-  btn.addEventListener("click", () => {
-    const current = document.documentElement.getAttribute("data-theme") || "dark";
-    const next = current === "dark" ? "light" : "dark";
-    try {
-      localStorage.setItem("rss_dr4s_theme", next);
-    } catch (_e) {
-      // Ignore storage errors
+    root.setAttribute("data-theme", theme);
+    root.setAttribute("data-color-theme", colorTheme);
+    root.setAttribute("data-paper-font", paperFont);
+    root.setAttribute("data-paper-font-size", paperFontSize);
+    if (metaColorScheme) {
+      metaColorScheme.content = theme === "light" ? "light" : "dark";
     }
-    applyTheme(next);
+
+    syncRadioGroup("appearance_mode", theme);
+    syncRadioGroup("appearance_color_theme", colorTheme);
+    syncRadioGroup("appearance_paper_font", paperFont);
+    syncRadioGroup("appearance_paper_font_size", paperFontSize);
+  }
+
+  function persistAppearance(storageKey, value) {
+    try {
+      localStorage.setItem(storageKey, value);
+    } catch (_e) {
+      // Ignore storage errors (e.g. restricted storage)
+    }
+  }
+
+  function bindRadioGroup(inputName, prefKey) {
+    document.querySelectorAll(`input[name="${inputName}"]`).forEach((input) => {
+      input.addEventListener("change", () => {
+        if (!input.checked) return;
+        const nextVal = sanitizeAppearanceValue(prefKey, input.value);
+        persistAppearance(APPEARANCE_STORAGE_KEYS[prefKey], nextVal);
+        applyAppearance({ [prefKey]: nextVal });
+      });
+    });
+  }
+
+  applyAppearance({
+    theme: root.getAttribute("data-theme"),
+    colorTheme: root.getAttribute("data-color-theme"),
+    paperFont: root.getAttribute("data-paper-font"),
+    paperFontSize: root.getAttribute("data-paper-font-size"),
   });
 
+  bindRadioGroup("appearance_mode", "theme");
+  bindRadioGroup("appearance_color_theme", "colorTheme");
+  bindRadioGroup("appearance_paper_font", "paperFont");
+  bindRadioGroup("appearance_paper_font_size", "paperFontSize");
+
   window.addEventListener("storage", (e) => {
-    if (e.key === "rss_dr4s_theme" && e.newValue) {
-      applyTheme(e.newValue);
+    if (e.key === APPEARANCE_STORAGE_KEYS.theme && e.newValue) {
+      applyAppearance({ theme: e.newValue });
+    } else if (e.key === APPEARANCE_STORAGE_KEYS.colorTheme && e.newValue) {
+      applyAppearance({ colorTheme: e.newValue });
+    } else if (e.key === APPEARANCE_STORAGE_KEYS.paperFont && e.newValue) {
+      applyAppearance({ paperFont: e.newValue });
+    } else if (e.key === APPEARANCE_STORAGE_KEYS.paperFontSize && e.newValue) {
+      applyAppearance({ paperFontSize: e.newValue });
     }
   });
 }
@@ -3450,15 +3565,98 @@ function initTauriLiveSync() {
   }
 }
 
+// --- Score Breakdown Visibility Toggle (Global & Per-Entry) ---
+
+const SCORE_BREAKDOWN_STORAGE_KEY = "rss_dr4s_show_score_breakdowns";
+
+function syncScoreToggleButtonsUI() {
+  const isShown = Boolean(state.showAllScores);
+  document.querySelectorAll(".btn-toggle-all-scores").forEach((btn) => {
+    btn.setAttribute("aria-pressed", isShown ? "true" : "false");
+    const labelEl = btn.querySelector(".toggle-all-scores-label");
+    if (labelEl) {
+      labelEl.textContent = isShown ? "Hide All Scores" : "Show All Scores";
+    }
+  });
+}
+
+function setAllScoreBreakdownsVisible(visible, persist = true) {
+  const isShown = Boolean(visible);
+  state.showAllScores = isShown;
+  if (persist) {
+    try {
+      localStorage.setItem(SCORE_BREAKDOWN_STORAGE_KEY, isShown ? "1" : "0");
+    } catch (_e) {
+      // Ignore storage errors
+    }
+  }
+  syncScoreToggleButtonsUI();
+
+  document.querySelectorAll(".entry-card").forEach((card) => {
+    const breakdown = card.querySelector(".jev-breakdown-wrap");
+    const toggleBtn = card.querySelector(".entry-scores-toggle");
+    if (breakdown) {
+      breakdown.classList.toggle("hidden", !isShown);
+    }
+    if (toggleBtn) {
+      toggleBtn.setAttribute("aria-expanded", isShown ? "true" : "false");
+      const labelEl = toggleBtn.querySelector(".entry-scores-toggle-label");
+      if (labelEl) {
+        labelEl.textContent = isShown ? "Hide Scores" : "Show Scores";
+      }
+    }
+  });
+}
+
+function initScoreBreakdownToggle() {
+  try {
+    const saved = localStorage.getItem(SCORE_BREAKDOWN_STORAGE_KEY);
+    if (saved === "0") state.showAllScores = false;
+    else if (saved === "1") state.showAllScores = true;
+  } catch (_e) {
+    // Keep default true
+  }
+  syncScoreToggleButtonsUI();
+
+  document.querySelectorAll(".btn-toggle-all-scores").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      setAllScoreBreakdownsVisible(!state.showAllScores, true);
+    });
+  });
+
+  window.addEventListener("storage", (e) => {
+    if (e.key === SCORE_BREAKDOWN_STORAGE_KEY && e.newValue !== null) {
+      setAllScoreBreakdownsVisible(e.newValue !== "0", false);
+    }
+  });
+}
+
 // --- Event Listeners Setup ---
 
 function initEventListeners() {
-  initThemeToggle();
+  initAppearanceSettings();
+  initScoreBreakdownToggle();
   initAiInfoFrame();
   initTauriLiveSync();
 
   // Prevent summary toggle when clicking inline checkboxes/inputs inside <summary>
   document.body.addEventListener("click", (e) => {
+    const scoresToggle = e.target.closest(".entry-scores-toggle");
+    if (scoresToggle) {
+      const card = scoresToggle.closest(".entry-main");
+      const breakdownEl = card && card.querySelector(".jev-breakdown-wrap");
+      if (breakdownEl) {
+        const isNowOpen = breakdownEl.classList.toggle("hidden") === false;
+        scoresToggle.setAttribute("aria-expanded", isNowOpen ? "true" : "false");
+        const labelEl = scoresToggle.querySelector(".entry-scores-toggle-label");
+        if (labelEl) {
+          labelEl.textContent = isNowOpen ? "Hide Scores" : "Show Scores";
+        } else {
+          scoresToggle.textContent = isNowOpen ? "Hide Scores" : "Show Scores";
+        }
+      }
+      return;
+    }
     const abstractToggle = e.target.closest(".entry-abstract-toggle");
     if (abstractToggle) {
       const card = abstractToggle.closest(".entry-main");
@@ -3468,13 +3666,9 @@ function initEventListeners() {
         abstractToggle.setAttribute("aria-expanded", isNowOpen ? "true" : "false");
         const labelEl = abstractToggle.querySelector(".entry-abstract-toggle-label");
         if (labelEl) {
-          labelEl.textContent = isNowOpen
-            ? "Hide Abstract / Summary"
-            : "Show Abstract / Summary";
+          labelEl.textContent = isNowOpen ? "Hide Abstract" : "Show Abstract";
         } else {
-          abstractToggle.textContent = isNowOpen
-            ? "Hide Abstract / Summary"
-            : "Show Abstract / Summary";
+          abstractToggle.textContent = isNowOpen ? "Hide Abstract" : "Show Abstract";
         }
       }
       return;

@@ -1,7 +1,7 @@
 {
   "name": "rss-decisionranking4science",
   "private": true,
-  "version": "0.2.0-alpha.1",
+  "version": "0.2.0-alpha.2",
   "license": "CC0-1.0",
   "description": "Multi-platform Tauri v2 Scientific RSS Reader & Decision-Model Relevance Ranker",
   "scripts": {

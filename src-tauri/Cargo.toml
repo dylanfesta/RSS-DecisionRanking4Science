@@ -1,6 +1,6 @@
 [package]
 name = "rss-decisionranking4science"
-version = "0.2.0-alpha.1"
+version = "0.2.0-alpha.2"
 license = "CC0-1.0"
 repository = "https://github.com/dylanfesta/RSS-DecisionRanking4Science"
 description = "Scientific RSS reader with decision-model relevance ranking (Multi-Platform Tauri v2)"

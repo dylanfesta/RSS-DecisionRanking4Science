@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="en" data-theme="dark">
+<html lang="en" data-theme="dark" data-color-theme="blue" data-paper-font="sans" data-paper-font-size="md">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -8,12 +8,30 @@
   <script>
     (function () {
       try {
-        const saved = localStorage.getItem("rss_dr4s_theme") || "dark";
-        document.documentElement.setAttribute("data-theme", saved);
+        const validThemes = new Set(["dark", "light"]);
+        const validColors = new Set(["blue", "green", "dandelion", "salmon"]);
+        const validFonts = new Set(["sans", "serif"]);
+        const validSizes = new Set(["sm", "md", "lg", "xl"]);
+        const storedTheme = localStorage.getItem("rss_dr4s_theme");
+        const storedColor = localStorage.getItem("rss_dr4s_color_theme");
+        const storedFont = localStorage.getItem("rss_dr4s_paper_font");
+        const storedSize = localStorage.getItem("rss_dr4s_paper_font_size");
+        const theme = validThemes.has(storedTheme) ? storedTheme : "dark";
+        const color = validColors.has(storedColor) ? storedColor : "blue";
+        const font = validFonts.has(storedFont) ? storedFont : "sans";
+        const fontSize = validSizes.has(storedSize) ? storedSize : "md";
+        const root = document.documentElement;
+        root.setAttribute("data-theme", theme);
+        root.setAttribute("data-color-theme", color);
+        root.setAttribute("data-paper-font", font);
+        root.setAttribute("data-paper-font-size", fontSize);
         const meta = document.querySelector('meta[name="color-scheme"]');
-        if (meta) meta.content = saved === "light" ? "light" : "dark";
+        if (meta) meta.content = theme === "light" ? "light" : "dark";
       } catch (_e) {
         document.documentElement.setAttribute("data-theme", "dark");
+        document.documentElement.setAttribute("data-color-theme", "blue");
+        document.documentElement.setAttribute("data-paper-font", "sans");
+        document.documentElement.setAttribute("data-paper-font-size", "md");
       }
     })();
   </script>
@@ -63,31 +81,32 @@
         class="btn btn-sm btn-info-pill"
         id="btn-toggle-ai-info"
         aria-expanded="false"
+        aria-controls="ai-skills-info-frame"
         title="Show or hide the AI Skills Folder and About frame"
       >
         🤖 AI Skills &amp; Info
       </button>
-
-      <button type="button" class="btn btn-sm btn-secondary" id="btn-theme-toggle" title="Toggle Dark / Light theme">
-        🌙 Dark
-      </button>
     </div>
   </header>
 
-  <!-- EXPANDABLE INFO / ABOUT & AI SKILLS WORKSPACE FRAME -->
-  <section class="info-frame-wrapper" aria-label="AI Skills Workspace and Application Info">
-    <details id="ai-skills-info-frame" class="info-expandable-frame">
-      <summary class="info-frame-summary">
+  <!-- ON-DEMAND AI SKILLS & ABOUT WORKSPACE FRAME (toggled by header button) -->
+  <section
+    id="ai-skills-info-frame"
+    class="info-frame-wrapper hidden"
+    aria-label="AI Skills Workspace and Application Info"
+  >
+    <div class="info-expandable-frame">
+      <div class="info-frame-header">
         <div class="summary-left">
-          <span class="expand-chevron" aria-hidden="true">▶</span>
           <span class="info-badge">AI Skills &amp; About</span>
-          <strong>Interact via AI Agents directly from your Data Folder — No system-wide skills needed</strong>
+          <strong>Interact via AI Agents directly from your Data Folder</strong>
           <code id="info-summary-folder-path">~/RSS-DecisionRanking4Science</code>
         </div>
         <div class="summary-right">
           <span class="status-pill-ok" id="info-skills-status-pill">✓ Skills Provisioned</span>
+          <button type="button" class="btn btn-xs btn-ghost" id="btn-close-info-frame-top" aria-label="Close AI Skills and Info frame">✕ Close</button>
         </div>
-      </summary>
+      </div>
 
       <div class="info-frame-body">
         <div class="info-grid-3">
@@ -220,7 +239,7 @@
           <div class="info-panel-card">
             <div class="info-card-title-row">
               <strong>⚛ 3. About RSS-DecisionRanking4Science</strong>
-              <span class="badge badge-muted" id="app-version-badge">v0.2.0-alpha.1 Tauri</span>
+              <span class="badge badge-muted" id="app-version-badge">v0.2.0-alpha.2 Tauri</span>
             </div>
             <ul class="about-feature-list">
               <li>
@@ -242,7 +261,7 @@
           </div>
         </div>
       </div>
-    </details>
+    </div>
   </section>
 
   <nav class="main-nav" aria-label="Primary Navigation">
@@ -278,7 +297,11 @@
       Queries &amp; Tester <span class="badge badge-muted" id="nav-badge-queries">0</span>
     </button>
     <button type="button" class="nav-tab" data-tab="tab-settings">
-      Settings
+      <svg class="nav-tab-icon" aria-hidden="true" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <circle cx="12" cy="12" r="3"></circle>
+        <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+      </svg>
+      <span>Settings</span>
     </button>
   </nav>
 
@@ -377,12 +400,46 @@
         </div>
 
         <div class="toolbar-subrow">
-          <div id="refresh-summary-banner" class="refresh-banner hidden" role="status"></div>
+          <div class="toolbar-subrow-left">
+            <button
+              type="button"
+              class="btn btn-xs btn-outline btn-toggle-all-scores"
+              id="btn-toggle-all-scores"
+              aria-pressed="true"
+              title="Hide or show query score breakdowns on all paper cards"
+            >
+              <svg class="entry-footer-icon" aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="21" x2="4" y2="14"></line>
+                <line x1="4" y1="10" x2="4" y2="3"></line>
+                <line x1="12" y1="21" x2="12" y2="12"></line>
+                <line x1="12" y1="8" x2="12" y2="3"></line>
+                <line x1="20" y1="21" x2="20" y2="16"></line>
+                <line x1="20" y1="12" x2="20" y2="3"></line>
+                <line x1="1" y1="14" x2="7" y2="14"></line>
+                <line x1="9" y1="8" x2="15" y2="8"></line>
+                <line x1="17" y1="16" x2="23" y2="16"></line>
+              </svg>
+              <span class="toggle-all-scores-label">Hide All Scores</span>
+            </button>
+            <div id="refresh-summary-banner" class="refresh-banner hidden" role="status"></div>
+          </div>
           <div class="bulk-archive-controls">
             <label for="bulk-threshold-input" class="muted-label">Archive active entries below:</label>
             <input type="number" id="bulk-threshold-input" class="input input-xs" value="35" min="-100" max="100" step="5" />
             <span class="muted-label">%</span>
-            <button type="button" class="btn btn-xs btn-outline" id="btn-archive-below">Archive Below %</button>
+            <button
+              type="button"
+              class="btn btn-xs btn-outline btn-icon-execute"
+              id="btn-archive-below"
+              title="Move all entries below the specified score to the archive"
+              aria-label="Move all entries below the specified score to the archive"
+            >
+              <svg aria-hidden="true" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="21 8 21 21 3 21 3 8"></polyline>
+                <rect x="1" y="3" width="22" height="5"></rect>
+                <line x1="10" y1="12" x2="14" y2="12"></line>
+              </svg>
+            </button>
           </div>
         </div>
       </div>
@@ -443,6 +500,30 @@
               </div>
             </div>
           </search>
+        </div>
+        <div class="toolbar-subrow">
+          <div class="toolbar-subrow-left">
+            <button
+              type="button"
+              class="btn btn-xs btn-outline btn-toggle-all-scores"
+              id="btn-archive-toggle-all-scores"
+              aria-pressed="true"
+              title="Hide or show query score breakdowns on all paper cards"
+            >
+              <svg class="entry-footer-icon" aria-hidden="true" viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <line x1="4" y1="21" x2="4" y2="14"></line>
+                <line x1="4" y1="10" x2="4" y2="3"></line>
+                <line x1="12" y1="21" x2="12" y2="12"></line>
+                <line x1="12" y1="8" x2="12" y2="3"></line>
+                <line x1="20" y1="21" x2="20" y2="16"></line>
+                <line x1="20" y1="12" x2="20" y2="3"></line>
+                <line x1="1" y1="14" x2="7" y2="14"></line>
+                <line x1="9" y1="8" x2="15" y2="8"></line>
+                <line x1="17" y1="16" x2="23" y2="16"></line>
+              </svg>
+              <span class="toggle-all-scores-label">Hide All Scores</span>
+            </button>
+          </div>
         </div>
       </div>
 
@@ -745,11 +826,13 @@
       </div>
     </section>
 
-    <!-- TAB 5: SETTINGS -->
+    <!-- TAB 5: SETTINGS (2x2 Grid) -->
     <section id="tab-settings" class="tab-panel">
       <div class="settings-grid">
-        <div class="card form-card max-w-md">
-          <h2 id="settings-provider-heading">Decision Provider, API URL &amp; Model Settings</h2>
+        <!-- Column 1: Provider Settings + Import & Export -->
+        <div class="settings-col">
+          <div class="card form-card">
+            <h2 id="settings-provider-heading">Decision Provider, API URL &amp; Model Settings</h2>
           <form id="settings-form" aria-labelledby="settings-provider-heading">
             <div class="field">
               <label for="setting-ai-provider">Decision Provider Preset</label>
@@ -877,10 +960,9 @@
               <button type="button" class="btn btn-secondary" id="btn-settings-manage-key">🔑 Set / Unlock API Key</button>
             </div>
           </form>
-        </div>
+          </div>
 
-        <div class="settings-side-stack">
-          <div class="card form-card max-w-md">
+          <div class="card form-card">
             <h2>Import &amp; Export Feeds, Rules &amp; Rankings (TOML)</h2>
             <p class="section-desc" style="margin-bottom: 0.85rem;">
               Export your complete RSS feed list (including <strong>name</strong>, <strong>URL</strong>, <strong>category</strong>, and <strong>tags</strong>) together with all Decision &amp; Text filter rules and custom ranking tabs to an easy-to-read <code>.toml</code> file. API keys are never exported.
@@ -893,11 +975,128 @@
               <button type="button" class="btn btn-secondary btn-import-toml">📥 Import from TOML...</button>
             </div>
           </div>
+        </div>
 
-          <div class="card form-card max-w-md">
+        <!-- Column 2: Appearance & Fonts + Data & AI Skills Folder -->
+        <div class="settings-col">
+          <div class="card form-card" id="settings-appearance-card">
+            <h2 id="settings-appearance-heading">Appearance &amp; Fonts</h2>
+            <p class="section-desc" style="margin-bottom: 0.9rem;">
+              Customize light/dark mode, color palette, and the reading typography for paper titles, authors, and abstracts. Changes apply immediately.
+            </p>
+
+            <fieldset class="appearance-fieldset">
+              <legend class="appearance-legend">Mode</legend>
+              <div class="appearance-segmented-group">
+                <label class="appearance-segment">
+                  <input type="radio" name="appearance_mode" value="light" />
+                  <span class="appearance-segment-label">☀️ Light</span>
+                </label>
+                <label class="appearance-segment">
+                  <input type="radio" name="appearance_mode" value="dark" checked />
+                  <span class="appearance-segment-label">🌙 Dark</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="appearance-fieldset">
+              <legend class="appearance-legend">Color Theme</legend>
+              <div class="color-theme-grid">
+                <label class="color-theme-option">
+                  <input type="radio" name="appearance_color_theme" value="blue" checked />
+                  <span class="color-theme-swatch swatch-blue" aria-hidden="true"></span>
+                  <span class="color-theme-copy">
+                    <strong>Slate Blue</strong>
+                    <span class="muted-label">Default</span>
+                  </span>
+                </label>
+                <label class="color-theme-option">
+                  <input type="radio" name="appearance_color_theme" value="green" />
+                  <span class="color-theme-swatch swatch-green" aria-hidden="true"></span>
+                  <span class="color-theme-copy">
+                    <strong>Botanical Green</strong>
+                    <span class="muted-label">Sage &amp; Emerald</span>
+                  </span>
+                </label>
+                <label class="color-theme-option">
+                  <input type="radio" name="appearance_color_theme" value="dandelion" />
+                  <span class="color-theme-swatch swatch-dandelion" aria-hidden="true"></span>
+                  <span class="color-theme-copy">
+                    <strong>Dandelion Gold</strong>
+                    <span class="muted-label">Warm Golden</span>
+                  </span>
+                </label>
+                <label class="color-theme-option">
+                  <input type="radio" name="appearance_color_theme" value="salmon" />
+                  <span class="color-theme-swatch swatch-salmon" aria-hidden="true"></span>
+                  <span class="color-theme-copy">
+                    <strong>Warm Salmon</strong>
+                    <span class="muted-label">Coral &amp; Blush</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="appearance-fieldset">
+              <legend class="appearance-legend">Paper Font (Title, Authors &amp; Abstract)</legend>
+              <div class="appearance-font-grid">
+                <label class="appearance-font-option">
+                  <input type="radio" name="appearance_paper_font" value="sans" checked />
+                  <span class="font-sample font-sample-sans" aria-hidden="true">Aa</span>
+                  <span class="appearance-font-copy">
+                    <strong>Sans-serif</strong>
+                    <span class="muted-label">Clean UI sans</span>
+                  </span>
+                </label>
+                <label class="appearance-font-option">
+                  <input type="radio" name="appearance_paper_font" value="serif" />
+                  <span class="font-sample font-sample-serif" aria-hidden="true">Aa</span>
+                  <span class="appearance-font-copy">
+                    <strong>Serif</strong>
+                    <span class="muted-label">Modern editorial</span>
+                  </span>
+                </label>
+              </div>
+            </fieldset>
+
+            <fieldset class="appearance-fieldset">
+              <legend class="appearance-legend">Paper Font Size</legend>
+              <div class="appearance-segmented-group size-4">
+                <label class="appearance-segment">
+                  <input type="radio" name="appearance_paper_font_size" value="sm" />
+                  <span class="appearance-segment-label">Small</span>
+                </label>
+                <label class="appearance-segment">
+                  <input type="radio" name="appearance_paper_font_size" value="md" checked />
+                  <span class="appearance-segment-label">Medium</span>
+                </label>
+                <label class="appearance-segment">
+                  <input type="radio" name="appearance_paper_font_size" value="lg" />
+                  <span class="appearance-segment-label">Large</span>
+                </label>
+                <label class="appearance-segment">
+                  <input type="radio" name="appearance_paper_font_size" value="xl" />
+                  <span class="appearance-segment-label">Extra Large</span>
+                </label>
+              </div>
+            </fieldset>
+
+            <div class="appearance-paper-preview" aria-label="Live paper typography preview">
+              <div class="appearance-preview-eyebrow">Live Paper Preview</div>
+              <div class="entry-title appearance-preview-title">
+                Synaptic Plasticity and Spiking Dynamics in Recurrent Cortical Microcircuits
+              </div>
+              <div class="entry-authors appearance-preview-authors">
+                Jane Doe, Sofia Müller, Mario Rossi
+              </div>
+              <div class="entry-abstract-text appearance-preview-abstract">We analyze how local spike-timing-dependent plasticity shapes persistent attractors and rapid sensory adaptation across laminar neural populations.</div>
+            </div>
+          </div>
+
+          <div class="card form-card">
             <div class="split-header-sm" style="margin-bottom: 0.45rem;">
               <h2 style="margin: 0;">Data &amp; AI Skills Folder</h2>
-              <span class="badge badge-muted" id="settings-version-badge">v0.2.0-alpha.1</span>
+              <span class="badge badge-muted" id="settings-version-badge">v0.2.0-alpha.2</span>
             </div>
             <p class="section-desc" style="margin-bottom: 0.85rem;">
               Configure the folder where RSS-DecisionRanking4Science stores <code>rss_ranking.db</code>, <code>secrets.enc</code>, and provisions the local AI skills (<code>.agents/skills/</code>, <code>AGENTS.md</code>, and <code>./rss-dr4s</code>).
