@@ -1003,6 +1003,40 @@ details:not([open])::details-content {
   }
 }
 
+.settings-about-card {
+  margin-top: 1.25rem;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 1rem;
+}
+
+.settings-about-copy {
+  flex: 1 1 360px;
+  min-inline-size: 0;
+}
+
+.settings-about-title-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+  margin-bottom: 0.3rem;
+  font-size: 0.95rem;
+}
+
+.settings-about-links {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.settings-about-links a {
+  text-decoration: none;
+}
+
 .field {
   margin-bottom: 0.85rem;
 }

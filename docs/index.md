@@ -10,11 +10,12 @@ What if you could write your own recommendation and ranking algorithms, run them
 
 The idea behind **RSS-DecisionRanking4Science** is simple:
 
-1. Follows your scientific field's journals through RSS feeds.
-2. Tries to download the full abstract when it is not provided in the RSS feed.
-3. Runs a completely transparent set of queries on each abstract. Those can be classic filters (searching for specific authors or words) or **based on a decision model (Jev)**.
-4. The papers are processed and appear in ranked order, with a detailed breakdown of the ranking score.
-5. Multiple ranking profiles are possible (so that you can follow multiple subfields).
+1. Follow your scientific field's journals through RSS feeds.
+2. Download the full abstract when it is not provided in the RSS feed.
+3. Run a completely transparent set of queries on each abstract. Those can be classic filters (searching for specific authors or words) or **based on a decision model such as Jev** (this is the non-free part).
+4. Display the papers in ranked order, with a detailed breakdown of the ranking score.
+5. Allow for multiple ranking profiles.
+6. Includes Skills and APIs that allow to add RSS feeds and define rules in natural language with your favorite AI agent (🤖 very experimental!)
 
 *This work was supported in part by complimentary access to Google Antigravity and Gemini 4 Carbon to accelerate scientific workflows. I thank the Antigravity team for their generosity.*
 
@@ -46,7 +47,7 @@ flowchart LR
 
 ### Is this a general-purpose RSS reader?
 
-Definitely not! I tested it *only* on RSS feeds from scientific journals, with specific fields such as author, abstract, and DOI. There are many excellent free and open-source RSS readers with text-based filters. For example, I use [NotQuiteRSS](https://github.com/birdie-github/notquiterss).
+Definitely not! I tested it *only* on RSS feeds from scientific journals. I assume entries have specific fields such as author, abstract, and DOI. There are many excellent free and open-source RSS readers with text-based filters. For example, I use [NotQuiteRSS](https://github.com/birdie-github/notquiterss).
 
 ### I really like the current list of papers that popped up—can I save it permanently?
 
@@ -55,7 +56,7 @@ No. This app is intended as a way to discover fresh new papers on a daily or wee
 
 ### Can I use this app for literature search?
 
-No. Right now, the app reads papers exclusively from the RSS feeds specified.
+No. Right now, the app reads papers *only* from the RSS feeds set by the user.
 
 ### What do you mean, it's not free?
 
