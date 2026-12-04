@@ -23,7 +23,7 @@ The idea behind **RSS-DecisionRanking4Science** is simple:
 3. Run a completely transparent set of queries on each abstract. Those can be classic filters (searching for specific authors or words) or **based on a decision model such as Jev** (this is the non-free part).
 4. Display the papers in ranked order, with a detailed breakdown of the ranking score.
 5. Allow for multiple ranking profiles.
-6. Includes Skills and APIs that allow to add RSS feeds and define rules in natural language with your favorite AI agent (🤖 very experimental!)
+6. Includes Skills and APIs that allow your favorite AI agent to refresh & rank feeds (via a lightweight password pop-up), retrieve & discuss papers, archive items, add RSS feeds, and define rules in natural language (🤖 very experimental!)
 
 *This work was supported in part by complimentary access to Google Antigravity and Gemini 4 Carbon to accelerate scientific workflows. I thank the Antigravity team for their generosity.*
 
@@ -103,12 +103,15 @@ RSS-DecisionRanking4Science/
 │       ├── text_query.rs              # Accent-invariant `text_author` & `text_title_abstract` engine
 │       ├── rss_service.rs             # RSS 2.0, Atom 1.0 & RDF RSS 1.0 parser + SHA-256 entry UIDs
 │       ├── abstract_enricher.rs       # 7-stage waterfall (arXiv/Crossref/OpenAlex/PubMed/EPMC/S2/HTML)
+│       ├── http_client.rs             # Proxy (`HTTP_PROXY`/`HTTPS_PROXY`) & custom/system CA builder
 │       ├── config_toml.rs             # Human-readable TOML export/import + conflict detection
 │       ├── version_manager.rs         # Automatic `backups/v<ver>/` snapshots & rolling TOML recovery
 │       ├── crypto_store.rs            # PBKDF2-HMAC-SHA256 (600k iter) + AES-256-GCM key store
 │       ├── skills_provisioner.rs      # Provisions `~/RSS-DecisionRanking4Science` skills & wrappers
-│       └── agent_cli.rs               # `clap` CLI (`feeds`, `queries`, `rankings`, `config`, etc.)
-├── .agents/skills/                    # Embedded AI Agent skills (`manage-rss-feeds`, `manage-text-queries`,
+│       ├── password_popup.rs          # Cross-platform OS password pop-up for headless CLI refresh
+│       └── agent_cli.rs               # `clap` CLI (`refresh`, `entries`, `feeds`, `queries`, `config`, etc.)
+├── .agents/skills/                    # Embedded AI Agent skills (`refresh-and-rank`, `retrieve-ranked-items`,
+│                                      # `archive-items`, `manage-rss-feeds`, `manage-text-queries`,
 │                                      # `manage-decision-queries`, `import-export-config`)
 ├── docs/ & mkdocs.yml                 # MkDocs Material documentation source
 ├── scripts/set-version.sh             # Single-command SemVer + WiX MSI version synchronizer
@@ -167,7 +170,11 @@ mkdocs build --strict
 # Customize primary ranking or create custom Multi-Ranking tabs
 ./rss-dr4s rankings list
 ./rss-dr4s rankings set --name "Spiking & Authors" --queries "Key Authors" "Spiking Keywords"
-./rss-dr4s entries list --status active --ranking "Spiking & Authors" --limit 10
+# Refresh feeds (opens lightweight OS password pop-up if needed), retrieve & archive items
+./rss-dr4s refresh --format markdown
+./rss-dr4s entries list --status active --ranking "Spiking & Authors" --format markdown
+./rss-dr4s entries archive --ids 12 15
+./rss-dr4s entries archive --all --except 14 22
 
 # Configure Decision-Model providers & portable TOML configs
 ./rss-dr4s providers list

@@ -1,14 +1,15 @@
 ---
 name: manage-text-queries
 description: >-
-  Create, edit, re-weight (positive boosts or negative penalties), test, or
-  delete fast local Text Queries for Author Lists (text_author) or Title/Abstract
-  search (text_title_abstract) in RSS-DecisionRanking4Science, and include them in
-  custom Multi-Ranking tabs. Use this skill whenever the user asks to filter or
-  boost specific authors, collaborators, or labs (e.g., "J Doe", "Jane Doe",
-  "Sofia Müller", "Mario Rossi"), add keyword/wildcard/phrase rules on titles and
-  abstracts (e.g., "neur*", "synaptic plasticity", AND/OR/NOT), or penalize errata,
-  corrections, or unwanted terms without making AI API calls.
+  List, inspect, create, edit, re-weight (positive boosts or negative penalties),
+  enable/disable, test, or remove fast local Text Queries for Author Lists
+  (text_author) or Title/Abstract search (text_title_abstract) in
+  RSS-DecisionRanking4Science, and include them in custom Multi-Ranking tabs. Use
+  this skill whenever the user asks to see, check, add, edit, or delete author or
+  keyword filter rules, boost specific authors/collaborators/labs (e.g., "J Doe",
+  "Jane Doe", "Sofia Müller", "Mario Rossi"), add wildcard/phrase rules on titles
+  and abstracts (e.g., "neur*", "synaptic plasticity", AND/OR/NOT), or penalize
+  errata, corrections, or unwanted terms without making AI API calls.
 ---
 
 # Manage Author & Title/Abstract Text Queries (`manage-text-queries`)
@@ -132,7 +133,7 @@ Text queries and Decision queries can be freely mixed in custom **Multi-Ranking 
   --name "Collaborators & Spiking Plasticity" \
   --queries "Favorite Labs & Collaborators" "Spiking & Plasticity Keywords" "Errata & Corrections (Penalty)"
 
-./rss-dr4s entries list --status active --ranking "Collaborators & Spiking Plasticity" --limit 10
+./rss-dr4s entries list --status active --ranking "Collaborators & Spiking Plasticity" --format markdown
 ```
 
 ---
@@ -164,4 +165,4 @@ curl -sS -X POST http://127.0.0.1:8765/api/queries/test \
 ## 5. Verification Step
 
 1. Every `./rss-dr4s queries set` command validates query syntax upfront (returning a clear error on unmatched parentheses, unclosed quotes, bare `*`, or invalid commas between full author names) and returns `top_active_entries_preview` with the updated top-ranked papers.
-2. Run `./rss-dr4s entries list --status active --limit 5` (optionally with `--ranking "<Tab Name>"`) to confirm matched papers show `"Match — ..."` in their `query_scores` breakdown.
+2. Run `./rss-dr4s entries list --status active --format markdown` (optionally with `--ranking "<Tab Name>"` or `--limit 5`) via the `retrieve-ranked-items` skill to confirm matched papers show `"Match — ..."` in their `Scores` breakdown.

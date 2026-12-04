@@ -287,7 +287,9 @@ pub fn resolve_active_provider_config(settings: &HashMap<String, String>) -> Act
         .filter(|s| !s.is_empty());
 
     let provider_name = if spec.id == "custom" {
-        custom_name.unwrap_or("Custom Decision Endpoint").to_string()
+        custom_name
+            .unwrap_or("Custom Decision Endpoint")
+            .to_string()
     } else {
         custom_name.unwrap_or(spec.name).to_string()
     };
@@ -473,7 +475,10 @@ pub fn build_openai_decisions_payload(
     let mut questions_arr = Vec::with_capacity(q_obj.len());
 
     for (key, q_spec) in q_obj {
-        let qtype = q_spec.get("type").and_then(|v| v.as_str()).unwrap_or("noul");
+        let qtype = q_spec
+            .get("type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("noul");
         let base_instr = q_spec
             .get("instructions")
             .and_then(|v| v.as_str())
@@ -483,13 +488,18 @@ pub fn build_openai_decisions_payload(
         if qtype == "noul" {
             let mut full_instr = base_instr.to_string();
             if let Some(crit) = q_spec.get("criteria").and_then(|c| c.as_object()) {
-                let t = crit.get("true").and_then(|v| v.as_str()).unwrap_or("").trim();
-                let f = crit.get("false").and_then(|v| v.as_str()).unwrap_or("").trim();
+                let t = crit
+                    .get("true")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
+                let f = crit
+                    .get("false")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .trim();
                 if !t.is_empty() || !f.is_empty() {
-                    full_instr = format!(
-                        "{} (True when: {} | False when: {})",
-                        base_instr, t, f
-                    );
+                    full_instr = format!("{} (True when: {} | False when: {})", base_instr, t, f);
                 }
             }
             questions_arr.push(json!({
@@ -532,7 +542,10 @@ pub fn build_openai_decisions_payload(
 
 /// Normalizes either `{ "answers": { "k": ... } }` (System One) or
 /// `{ "answers": [ { "name": "k", ... } ] }` (OpenAI `/v1/decisions`) into a keyed JSON object.
-pub fn extract_answers_map_from_response(data: &Value, is_zero_indexed_hint: bool) -> Result<Value, String> {
+pub fn extract_answers_map_from_response(
+    data: &Value,
+    is_zero_indexed_hint: bool,
+) -> Result<Value, String> {
     if let Some(answers) = data.get("answers") {
         if answers.is_object() {
             if !is_zero_indexed_hint {
@@ -705,9 +718,7 @@ pub fn normalize_jev_answer(query: &Value, answer: &Value) -> Result<Value, Stri
 
         let k = levels.len();
         let probs = answer.get("probabilities");
-        let raw_score = answer
-            .get("score")
-            .or_else(|| answer.get("expected_score"));
+        let raw_score = answer.get("score").or_else(|| answer.get("expected_score"));
         let zero_indexed_hint = answer
             .get("__zero_indexed_score")
             .and_then(|v| v.as_bool())
@@ -784,7 +795,10 @@ pub fn normalize_jev_answer(query: &Value, answer: &Value) -> Result<Value, Stri
                     let n = (idx as f64) / ((k - 1) as f64);
                     (n, (idx + 1) as f64, idx)
                 } else {
-                    let val = rs_str.parse::<f64>().unwrap_or(if zero_indexed_hint { 0.0 } else { 1.0 });
+                    let val =
+                        rs_str
+                            .parse::<f64>()
+                            .unwrap_or(if zero_indexed_hint { 0.0 } else { 1.0 });
                     if zero_indexed_hint {
                         let n = val / ((k - 1) as f64);
                         let b = (val.round() as isize).clamp(0, (k - 1) as isize) as usize;
@@ -975,10 +989,8 @@ async fn discover_decision_models_at(
                         })
                         .cloned()
                         .collect();
-                    let other_ids: Vec<String> = ids
-                        .into_iter()
-                        .filter(|m| !preferred.contains(m))
-                        .collect();
+                    let other_ids: Vec<String> =
+                        ids.into_iter().filter(|m| !preferred.contains(m)).collect();
                     let mut combined = preferred;
                     combined.extend(other_ids);
                     return combined;
@@ -990,23 +1002,22 @@ async fn discover_decision_models_at(
 }
 
 fn is_loopback_endpoint(url: &str) -> bool {
-    let lower = url.trim().to_lowercase();
-    lower.starts_with("http://127.0.0.1")
-        || lower.starts_with("https://127.0.0.1")
-        || lower.starts_with("http://localhost")
-        || lower.starts_with("https://localhost")
-        || lower.starts_with("http://[::1]")
-        || lower.starts_with("https://[::1]")
+    crate::http_client::is_loopback_url(url)
 }
 
 fn build_http_client_for_url(url: &str, timeout: Duration) -> Result<reqwest::Client, String> {
-    let mut builder = reqwest::Client::builder().timeout(timeout);
-    if is_loopback_endpoint(url) {
-        builder = builder.no_proxy();
-    }
-    builder
-        .build()
-        .map_err(|e| format!("Failed to create HTTP client: {}", e))
+    let builder = crate::http_client::configure_http_client_builder(
+        reqwest::Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(timeout),
+        is_loopback_endpoint(url),
+    );
+    builder.build().map_err(|e| {
+        format!(
+            "Failed to create HTTP client: {}",
+            crate::http_client::format_reqwest_error(&e)
+        )
+    })
 }
 
 pub async fn fetch_provider_models(
@@ -1020,10 +1031,9 @@ pub async fn fetch_provider_models(
         .map(|s| s.to_string())
         .collect();
 
-    let client = build_http_client_for_url(&provider_cfg.api_url, Duration::from_secs(10))?;
-
     let mut source = "curated_catalog";
     for models_url in derive_models_urls(provider_cfg) {
+        let client = build_http_client_for_url(&models_url, Duration::from_secs(10))?;
         let live = discover_decision_models_at(&client, &models_url, api_key).await;
         if !live.is_empty() {
             source = "live_endpoint";
@@ -1092,7 +1102,9 @@ pub async fn call_jev_decisions_with_client(
 
     let model = resolve_model_for_provider(&provider_cfg.provider_id, &provider_cfg.model);
     if model.trim().is_empty() {
-        return Err("Decision model name cannot be empty. Please set a model name in Settings.".to_string());
+        return Err(
+            "Decision model name cannot be empty. Please set a model name in Settings.".to_string(),
+        );
     }
 
     let wire_format = normalize_wire_format(&provider_cfg.wire_format);
@@ -1116,7 +1128,10 @@ pub async fn call_jev_decisions_with_client(
     // Attach OpenRouter identification headers only for OpenRouter so strict gateways never reject unknown headers
     if endpoint.contains("openrouter.ai") {
         req = req
-            .header("HTTP-Referer", "https://github.com/dylanfesta/RSS-DecisionRanking4Science")
+            .header(
+                "HTTP-Referer",
+                "https://github.com/dylanfesta/RSS-DecisionRanking4Science",
+            )
             .header("X-Title", "RSS-DecisionRanking4Science");
     }
 
@@ -1124,10 +1139,14 @@ pub async fn call_jev_decisions_with_client(
         req = req.header("Authorization", format!("Bearer {}", api_key.trim()));
     }
 
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| format!("{} request error ({}): {}", provider_cfg.provider_name, endpoint, e))?;
+    let resp = req.send().await.map_err(|e| {
+        format!(
+            "{} request error ({}): {}",
+            provider_cfg.provider_name,
+            endpoint,
+            crate::http_client::format_reqwest_error(&e)
+        )
+    })?;
 
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
@@ -1256,7 +1275,10 @@ pub async fn evaluate_entry_queries_with_client(
 
     for (key, q) in query_by_key {
         let qid = q.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-        let qtype = q.get("query_type").and_then(|v| v.as_str()).unwrap_or("noul");
+        let qtype = q
+            .get("query_type")
+            .and_then(|v| v.as_str())
+            .unwrap_or("noul");
         let raw_ans = answers.get(&key).cloned().unwrap_or_else(|| json!({}));
         let ans_obj = if raw_ans.is_object() {
             raw_ans

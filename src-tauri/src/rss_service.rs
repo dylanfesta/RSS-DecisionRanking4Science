@@ -6,7 +6,7 @@ use quick_xml::Reader;
 use regex::Regex;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 pub const USER_AGENT: &str = concat!(
@@ -161,7 +161,11 @@ pub fn parse_feed_content(
 ) -> Result<Value, String> {
     let raw_str = String::from_utf8_lossy(content);
     let trimmed = raw_str.trim();
-    let lower_head: String = trimmed.chars().take(1024).collect::<String>().to_lowercase();
+    let lower_head: String = trimmed
+        .chars()
+        .take(1024)
+        .collect::<String>()
+        .to_lowercase();
 
     if lower_head.contains("<html") || lower_head.contains("<!doctype html") {
         return Err(
@@ -218,7 +222,9 @@ pub fn parse_feed_content(
                     }
                     if let Some(ref mut item) = current_item {
                         if !href_val.is_empty()
-                            && (item.link.is_empty() || rel_val == "alternate" || rel_val.is_empty())
+                            && (item.link.is_empty()
+                                || rel_val == "alternate"
+                                || rel_val.is_empty())
                         {
                             item.link = href_val;
                         }
@@ -244,7 +250,9 @@ pub fn parse_feed_content(
                     }
                     if let Some(ref mut item) = current_item {
                         if !href_val.is_empty()
-                            && (item.link.is_empty() || rel_val == "alternate" || rel_val.is_empty())
+                            && (item.link.is_empty()
+                                || rel_val == "alternate"
+                                || rel_val.is_empty())
                         {
                             item.link = href_val;
                         }
@@ -482,38 +490,75 @@ pub async fn fetch_and_parse_feed(
         return parse_feed_content(&bytes, clean_url, feed_id, feed_title_override, max_entries);
     }
 
-    let lower_url = clean_url.to_ascii_lowercase();
-    let is_loopback = lower_url.starts_with("http://127.0.0.1")
-        || lower_url.starts_with("https://127.0.0.1")
-        || lower_url.starts_with("http://localhost")
-        || lower_url.starts_with("https://localhost")
-        || lower_url.starts_with("http://[::1]")
-        || lower_url.starts_with("https://[::1]");
+    let is_loopback = crate::http_client::is_loopback_url(clean_url);
 
-    static STANDARD_RSS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
-    static LOOPBACK_RSS_CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
+    static STANDARD_RSS_CLIENT: OnceLock<
+        Mutex<Option<(crate::http_client::NetworkEnvFingerprint, reqwest::Client)>>,
+    > = OnceLock::new();
+    static LOOPBACK_RSS_CLIENT: OnceLock<
+        Mutex<Option<(crate::http_client::CaEnvFingerprint, reqwest::Client)>>,
+    > = OnceLock::new();
 
     let client = if is_loopback {
-        LOOPBACK_RSS_CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(20))
-                .redirect(reqwest::redirect::Policy::limited(10))
-                .no_proxy()
-                .build()
-                .expect("Failed to initialize loopback RSS HTTP client")
-        })
+        let fp = crate::http_client::CaEnvFingerprint::from_env();
+        let cache = LOOPBACK_RSS_CLIENT.get_or_init(|| Mutex::new(None));
+        let cached = cache.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(k, _)| *k == fp)
+                .map(|(_, cli)| cli.clone())
+        });
+        if let Some(cli) = cached {
+            cli
+        } else {
+            let builder = crate::http_client::configure_http_client_builder(
+                reqwest::Client::builder()
+                    .user_agent(USER_AGENT)
+                    .connect_timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(20))
+                    .redirect(reqwest::redirect::Policy::limited(10)),
+                true,
+            );
+            let built = builder.build().map_err(|e| {
+                format!(
+                    "Failed to initialize loopback RSS HTTP client: {}",
+                    crate::http_client::format_reqwest_error(&e)
+                )
+            })?;
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((fp, built.clone()));
+            }
+            built
+        }
     } else {
-        STANDARD_RSS_CLIENT.get_or_init(|| {
-            reqwest::Client::builder()
-                .user_agent(USER_AGENT)
-                .connect_timeout(Duration::from_secs(8))
-                .timeout(Duration::from_secs(20))
-                .redirect(reqwest::redirect::Policy::limited(10))
-                .build()
-                .expect("Failed to initialize standard RSS HTTP client")
-        })
+        let fp = crate::http_client::NetworkEnvFingerprint::from_env();
+        let cache = STANDARD_RSS_CLIENT.get_or_init(|| Mutex::new(None));
+        let cached = cache.lock().ok().and_then(|g| {
+            g.as_ref()
+                .filter(|(k, _)| *k == fp)
+                .map(|(_, cli)| cli.clone())
+        });
+        if let Some(cli) = cached {
+            cli
+        } else {
+            let builder = crate::http_client::configure_http_client_builder(
+                reqwest::Client::builder()
+                    .user_agent(USER_AGENT)
+                    .connect_timeout(Duration::from_secs(8))
+                    .timeout(Duration::from_secs(20))
+                    .redirect(reqwest::redirect::Policy::limited(10)),
+                false,
+            );
+            let built = builder.build().map_err(|e| {
+                format!(
+                    "Failed to initialize standard RSS HTTP client: {}",
+                    crate::http_client::format_reqwest_error(&e)
+                )
+            })?;
+            if let Ok(mut g) = cache.lock() {
+                *g = Some((fp, built.clone()));
+            }
+            built
+        }
     };
 
     let resp = client
@@ -524,12 +569,19 @@ pub async fn fetch_and_parse_feed(
         )
         .send()
         .await
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| crate::http_client::format_reqwest_error(&e))?;
 
     if !resp.status().is_success() {
-        return Err(format!("HTTP status {} for URL {}", resp.status(), clean_url));
+        return Err(format!(
+            "HTTP status {} for URL {}",
+            resp.status(),
+            clean_url
+        ));
     }
 
-    let bytes = resp.bytes().await.map_err(|e| e.to_string())?;
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| crate::http_client::format_reqwest_error(&e))?;
     parse_feed_content(&bytes, clean_url, feed_id, feed_title_override, max_entries)
 }

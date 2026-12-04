@@ -5,7 +5,7 @@ SCRIPT_DIR="$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)"
 RELEASE_BIN="$SCRIPT_DIR/src-tauri/target/release/rss-decisionranking4science"
 DEBUG_BIN="$SCRIPT_DIR/src-tauri/target/debug/rss-decisionranking4science"
 
-if [ -x "$RELEASE_BIN" ]; then
+if [ -x "$RELEASE_BIN" ] && { [ ! -x "$DEBUG_BIN" ] || [ ! "$DEBUG_BIN" -nt "$RELEASE_BIN" ]; }; then
   exec "$RELEASE_BIN" "$@"
 elif [ -x "$DEBUG_BIN" ]; then
   exec "$DEBUG_BIN" "$@"

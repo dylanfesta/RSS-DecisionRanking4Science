@@ -6,7 +6,7 @@
 
 ## 1. Natural-Language Control via Your Data & AI Skills Folder
 
-Every Data & AI Skills Folder (by default `~/RSS-DecisionRanking4Science`) is automatically provisioned with local agent instructions and four specialized skills—no global plugin installation required:
+Every Data & AI Skills Folder (by default `~/RSS-DecisionRanking4Science`) is automatically provisioned with local agent instructions and seven specialized skills—no global plugin installation required:
 
 ```text
 ~/RSS-DecisionRanking4Science/
@@ -16,23 +16,43 @@ Every Data & AI Skills Folder (by default `~/RSS-DecisionRanking4Science`) is au
 ├── rss-dr4s.cmd                      # Local CLI wrapper (Windows)
 ├── AGENTS.md / CLAUDE.md / GEMINI.md # Agent entrypoints
 └── .agents/skills/
+    ├── refresh-and-rank/SKILL.md     # Background refresh (with OS password pop-up), scoring & full list
+    ├── retrieve-ranked-items/SKILL.md # Retrieve papers, abstracts, IDs & scores per ranking tab
+    ├── archive-items/SKILL.md        # Archive/restore items by ID/UID, --all, --except, or thresholds
     ├── manage-rss-feeds/SKILL.md     # Discover, test/preview, tag & add journal feeds
-    ├── manage-text-queries/SKILL.md  # Author List & Title/Abstract wildcard/Boolean rules
-    ├── manage-decision-queries/SKILL.md # Decision-Model rubrics, weights & Multi-Ranking tabs
+    ├── manage-text-queries/SKILL.md  # List, create, edit, weight & remove Author/Title/Abstract rules
+    ├── manage-decision-queries/SKILL.md # List, create, edit, weight & remove Decision queries & Multi-Ranking tabs
     └── import-export-config/SKILL.md # Portable TOML export/import with conflict resolution
 ```
 
-### How to Use It
+### How to Use It (Zero-GUI Daily Workflow)
 
-1. Click **🤖 AI Skills & Info → 📋 Copy Path** in the app header.
+1. Click **🤖 AI Skills & Info → 📋 Copy Path** in the app header (or `cd ~/RSS-DecisionRanking4Science`).
 2. Open your AI coding assistant inside `~/RSS-DecisionRanking4Science`.
-3. Ask in plain English:
+3. Ask in plain English—without ever opening the desktop app directly:
+   - *"Update my feeds and rank the new papers, then tell me what looks most interesting today."* → Runs `./rss-dr4s refresh --format markdown`, shows a small native OS password pop-up to unlock `secrets.enc` in RAM, fetches/enriches/scores everything in the background, and returns the full ranked list with abstracts, scores, and item IDs.
+   - *"How do the top papers look under my 'Spiking & Collaborators' ranking tab?"* → Runs `./rss-dr4s entries list --ranking "Spiking & Collaborators" --format markdown` (0 API calls).
+   - *"Keep those two dendritic plasticity papers and archive everything else."* → Runs `./rss-dr4s entries archive --all --except 14 22`.
+   - *"What queries and ranking tabs do I have right now? Remove the fMRI penalty rule."* → Runs `./rss-dr4s queries list`, `./rss-dr4s rankings list`, and `./rss-dr4s queries remove --name "..."`.
    - *"Subscribe to Nature Neuroscience, Neuron, and arXiv q-bio.NC—test each feed URL first and tag the arXiv feed as preprint."*
-   - *"Add an author query for Jane Doe OR Sofia Müller (+2.0), and penalize author corrections or errata (-3.0)."*
-   - *"Create a Decision rubric query for spiking network modeling depth (+2.5), and make a new ranking tab called 'Spiking & Collaborators'."*
    - *"Export my feeds, rules, and rankings to `./lab_reading_list.toml`."*
 
-Because `rss_ranking.db` runs in **SQLite WAL mode** with an automatic file-change watcher, every CLI update made by your AI agent updates the open **RSS-DecisionRanking4Science** desktop window **live**!
+Because `rss_ranking.db` runs in **SQLite WAL mode** (with a 5-second `busy_timeout` and automatic file-change watcher), you can even use the desktop UI and your AI agent **at the same time**:
+
+- **Live UI Sync**: Any CLI or HTTP change made by your AI agent (`archive`, `feeds`, `queries`, `rankings`, or `refresh`) automatically reloads the open desktop window within ~1 second.
+- **Smart Open-App Delegation**: If the desktop app is already open and unlocked when the agent runs `./rss-dr4s refresh`, the CLI delegates directly to the running app—skipping a duplicate password pop-up and preventing concurrent duplicate refreshes.
+
+### Output Formats, Item IDs & Sandbox / Proxy Notes
+
+- **Item Identifiers (`id` & `entry_uid`)**: Every returned paper carries both a concise integer primary key `id` (e.g. `42`) and a deterministic 32-char SHA-256 `entry_uid` (or any unambiguous 6+ character hex prefix). All are accepted by `entries get`, `entries archive` (`--ids` / `--except`), and `entries unarchive`.
+- **Agent-Optimized Output Formats (`--format` / `-f`)**:
+  - `markdown` *(recommended for LLM reading & natural-language Q&A)* — compact structured digest (~55% fewer tokens than pretty JSON) with `#rank · [ID | UID]`, relevance scores, per-rule breakdowns, and `- **Abstract:**`.
+  - `json` *(default, for scripts / `jq` / Python)* — structured bundle where each item stores its full abstract in `"summary"`, alongside `jsonl` (streaming) and `full-json` (with historical rule snapshots). Use `--output <file>` or `--offset` / `--limit` for very large lists.
+- **OS Password Pop-Up**: When `secrets.enc` is locked and AI Decision-Model rules need scoring, `./rss-dr4s refresh` opens a lightweight native password dialog (`zenity` / `kdialog` / `yad` / `wish` / `tkinter` on Linux, AppleScript on macOS, WinForms on Windows) with up to 3 attempts, decrypting strictly in ephemeral RAM and never exposing your password in chat. If only local Text Queries are enabled, zero pop-up is shown.
+- **AI Agent Sandboxes, Read-Only Mounts & Proxies**:
+  - Open your AI agent inside `~/RSS-DecisionRanking4Science` so `rss_ranking.db` is inside its writable workspace, and let `./rss-dr4s refresh` run **outside** display/network-blocking sandboxes so the password pop-up and HTTPS calls are allowed.
+  - Read-only commands (`workspace status`, `entries list`, `entries get`, `feeds list`, `queries list`, `rankings list`, `providers list`, `config export`) work even on read-only sandbox mounts, while write commands report the exact resolved `db_path` and sandbox hint if blocked.
+  - Outbound requests automatically honor `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` and custom TLS CA bundles (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_DIR`, `~/.curlrc`).
 
 ---
 
@@ -62,8 +82,14 @@ All `./rss-dr4s` commands work whether the desktop GUI is open or closed and out
 ./rss-dr4s rankings set --name "Collaborators Only" --queries "Favorite Authors"
 ./rss-dr4s rankings remove --name "Collaborators Only"
 
-# Ranked Entries & Abstract Re-Enrichment
-./rss-dr4s entries list --status active --ranking "Collaborators Only" --limit 10
+# Refresh, Retrieve, Archive & Re-Enrich Ranked Entries
+./rss-dr4s refresh --format markdown
+./rss-dr4s refresh --score-only --format markdown
+./rss-dr4s entries list --status active --ranking "Collaborators Only" --format markdown
+./rss-dr4s entries get --ids 12 15 --format markdown
+./rss-dr4s entries archive --ids 12 15
+./rss-dr4s entries archive --all --except 14 22
+./rss-dr4s entries unarchive --ids 12
 ./rss-dr4s entries enrich --status active
 ./rss-dr4s entries reset
 

@@ -1,14 +1,14 @@
 ---
 name: manage-decision-queries
 description: >-
-  Create, edit, re-weight (including positive boosts and negative penalties), or
-  delete AI Decision-Model relevance queries (noul Yes/No probabilities and score
-  ordered rubrics), local Text Queries (Author List or Title/Abstract), and
-  Multi-Ranking tabs in RSS-DecisionRanking4Science. Use this skill whenever the
-  user asks to add a Decision-Model relevance query (e.g., evaluated with TypeSafe
-  Jev, Cloudflare Clef, Perplexity Decider, or OpenAI Decisions), configure custom
-  ranking tabs over query subsets, penalize unwanted topics or methods (such as
-  fMRI, EEG, errata, or reviews), or adjust query weights.
+  List, inspect, create, edit, re-weight (positive boosts and negative penalties),
+  enable/disable, or remove AI Decision-Model relevance queries (noul Yes/No
+  probabilities and score ordered rubrics), local Text Queries (Author List or
+  Title/Abstract), and Multi-Ranking tabs in RSS-DecisionRanking4Science. Use this
+  skill whenever the user asks to see, check, list, add, modify, disable, or delete
+  current queries/rules or ranking tabs, evaluate with TypeSafe Jev, Cloudflare Clef,
+  Perplexity Decider, or OpenAI Decisions, penalize unwanted topics or methods (such
+  as fMRI, EEG, errata, or reviews), or adjust query weights.
 ---
 
 # Manage Decision-Model Queries, Weights & Multi-Ranking Tabs (`manage-decision-queries`)
@@ -105,8 +105,8 @@ Provide at least 2 `--levels` ordered from **lowest relevance (`[0]`)** to **hig
   --name "Spiking Network Models" \
   --queries "Spiking & Plasticity" "Single-Cell & Spatial Omics Focus"
 
-# View entries ordered by a specific ranking tab
-./rss-dr4s entries list --ranking "Spiking Network Models" --limit 10
+# View entries ordered by a specific ranking tab (full abstracts & scores)
+./rss-dr4s entries list --ranking "Spiking Network Models" --format markdown
 
 # Remove a ranking tab (removing --default promotes the next tab when 2+ tabs exist)
 ./rss-dr4s rankings remove --name "Spiking Network Models"
@@ -126,10 +126,11 @@ To quickly tune a positive or negative weight on an existing query by `--name` (
 ./rss-dr4s queries remove --name "Uses fMRI or EEG (Penalty)"
 ```
 
-## 8. Validation Step
+## 8. Validation & Scoring Step
 
 After creating, updating, or re-weighting a query:
 1. Check the JSON response returned by `queries set` or `queries weight`—it includes `top_active_entries_preview` showing the updated top 5 ranked papers.
-2. Or run `./rss-dr4s entries list --limit 5` to inspect the full ranked list.
+2. **Note on AI Decision Queries (`noul` / `score`)**: Re-weighting or editing ranking tabs recalculates scores instantly on already-scored papers, whereas adding a **new** Decision query (or changing its instructions/criteria) requires scoring active papers against the Decision API—use the `refresh-and-rank` skill (`./rss-dr4s refresh --score-only --format markdown`) to evaluate active papers via the lightweight password pop-up.
+3. Use `retrieve-ranked-items` (`./rss-dr4s entries list --format markdown`) to inspect the full ranked list, and `archive-items` (`./rss-dr4s entries archive ...`) to triage papers.
 
 > **Tip:** For full syntax rules and examples on Author List (`text_author`) and Title/Abstract (`text_title_abstract`) wildcard/Boolean queries, see the dedicated `manage-text-queries` skill. To export or import all filter rules, feeds, and rankings as a readable TOML file, see the `import-export-config` skill (`./rss-dr4s config export` / `./rss-dr4s config import`).

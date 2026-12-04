@@ -192,9 +192,7 @@ pub fn export_to_toml_string(db: &Database) -> Result<(String, usize, usize), St
     Ok((toml_text, f_cnt, q_cnt))
 }
 
-pub fn export_to_toml_with_counts(
-    db: &Database,
-) -> Result<(String, usize, usize, usize), String> {
+pub fn export_to_toml_with_counts(db: &Database) -> Result<(String, usize, usize, usize), String> {
     let feeds = db.list_feeds()?;
     let queries = db.list_queries(false)?;
     let mut rankings = Vec::new();
@@ -230,13 +228,19 @@ pub fn serialize_config_to_toml(
     let now = utc_now_iso();
 
     let mut out = String::new();
-    out.push_str("# RSS-DecisionRanking4Science Configuration — RSS Feeds, Filter Rules & Rankings\n");
+    out.push_str(
+        "# RSS-DecisionRanking4Science Configuration — RSS Feeds, Filter Rules & Rankings\n",
+    );
     out.push_str(&format!("# Exported at: {}\n", now));
     out.push_str("version = 1\n\n");
 
-    out.push_str("# ==============================================================================\n");
+    out.push_str(
+        "# ==============================================================================\n",
+    );
     out.push_str("# RSS / Atom Feeds\n");
-    out.push_str("# ==============================================================================\n");
+    out.push_str(
+        "# ==============================================================================\n",
+    );
 
     if feeds.is_empty() {
         out.push_str("# (No RSS feeds configured)\n");
@@ -271,14 +275,24 @@ pub fn serialize_config_to_toml(
     }
 
     out.push('\n');
-    out.push_str("# ==============================================================================\n");
+    out.push_str(
+        "# ==============================================================================\n",
+    );
     out.push_str("# Filter & Ranking Rules (Decision-Model AI & Fast Local Text Queries)\n");
-    out.push_str("# - type = \"noul\"                -> Decision Yes/No probability in [0.0, 1.0]\n");
+    out.push_str(
+        "# - type = \"noul\"                -> Decision Yes/No probability in [0.0, 1.0]\n",
+    );
     out.push_str("# - type = \"score\"               -> Decision Ordered rubric levels [0..K-1]\n");
-    out.push_str("# - type = \"text_author\"         -> Fast local Author match (accent-invariant)\n");
-    out.push_str("# - type = \"text_title_abstract\" -> Fast local Title/Abstract wildcard/Boolean match\n");
+    out.push_str(
+        "# - type = \"text_author\"         -> Fast local Author match (accent-invariant)\n",
+    );
+    out.push_str(
+        "# - type = \"text_title_abstract\" -> Fast local Title/Abstract wildcard/Boolean match\n",
+    );
     out.push_str("# - Positive weight boosts matching papers; negative weight penalizes them.\n");
-    out.push_str("# ==============================================================================\n");
+    out.push_str(
+        "# ==============================================================================\n",
+    );
 
     let mut qid_to_name: HashMap<i64, String> = HashMap::new();
     if queries.is_empty() {
@@ -291,7 +305,10 @@ pub fn serialize_config_to_toml(
                     qid_to_name.insert(id, name.to_string());
                 }
             }
-            let qtype = q.get("query_type").and_then(|v| v.as_str()).unwrap_or("noul");
+            let qtype = q
+                .get("query_type")
+                .and_then(|v| v.as_str())
+                .unwrap_or("noul");
             let weight = q.get("weight").and_then(|v| v.as_f64()).unwrap_or(1.0);
             let enabled = q.get("enabled").and_then(|v| v.as_bool()).unwrap_or(true);
             let instructions = q.get("instructions").and_then(|v| v.as_str()).unwrap_or("");
@@ -342,9 +359,13 @@ pub fn serialize_config_to_toml(
 
     if !rankings.is_empty() {
         out.push('\n');
-        out.push_str("# ==============================================================================\n");
+        out.push_str(
+            "# ==============================================================================\n",
+        );
         out.push_str("# Custom Multi-Ranking Tabs (Subsets of Filter Rules)\n");
-        out.push_str("# ==============================================================================\n");
+        out.push_str(
+            "# ==============================================================================\n",
+        );
 
         for r in rankings {
             let rname = r.get("name").and_then(|v| v.as_str()).unwrap_or("").trim();
@@ -361,7 +382,9 @@ pub fn serialize_config_to_toml(
                 .or_else(|| r.get("all_rules"))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
-            let rule_names: Vec<String> = if let Some(names_arr) = r.get("rule_names").and_then(|v| v.as_array()) {
+            let rule_names: Vec<String> = if let Some(names_arr) =
+                r.get("rule_names").and_then(|v| v.as_array())
+            {
                 names_arr
                     .iter()
                     .filter_map(|x| x.as_str().map(|s| s.to_string()))
@@ -386,7 +409,10 @@ pub fn serialize_config_to_toml(
             if is_def && use_all {
                 out.push_str("all_rules = true\n");
             } else {
-                out.push_str(&format!("rules = {}\n", format_inline_string_array(&rule_names)));
+                out.push_str(&format!(
+                    "rules = {}\n",
+                    format_inline_string_array(&rule_names)
+                ));
             }
         }
     }
@@ -472,10 +498,7 @@ pub fn parse_and_validate_toml(raw_toml: &str) -> Result<ParsedConfig, String> {
         }
         let instructions = rr.instructions.trim().to_string();
         if instructions.is_empty() {
-            return Err(format!(
-                "Filter rule '{}' is missing 'instructions'.",
-                name
-            ));
+            return Err(format!("Filter rule '{}' is missing 'instructions'.", name));
         }
 
         if is_text_query_type(&qtype) {
@@ -590,7 +613,10 @@ pub fn parse_and_validate_toml(raw_toml: &str) -> Result<ParsedConfig, String> {
         }
         if rrk.default {
             if seen_default {
-                return Err("TOML file marks more than one [[rankings]] entry with default = true.".to_string());
+                return Err(
+                    "TOML file marks more than one [[rankings]] entry with default = true."
+                        .to_string(),
+                );
             }
             seen_default = true;
         }
@@ -611,7 +637,9 @@ pub fn parse_and_validate_toml(raw_toml: &str) -> Result<ParsedConfig, String> {
     }
 
     if feeds.is_empty() && rules.is_empty() && rankings.is_empty() {
-        return Err("TOML file contains neither [[feeds]], [[rules]], nor [[rankings]].".to_string());
+        return Err(
+            "TOML file contains neither [[feeds]], [[rules]], nor [[rankings]].".to_string(),
+        );
     }
 
     Ok(ParsedConfig {
@@ -673,7 +701,10 @@ pub fn preview_toml_import(db: &Database, raw_toml: &str) -> Result<ImportPrevie
             .collect();
 
         let def_rk = db.get_default_ranking()?;
-        let def_name = def_rk["name"].as_str().unwrap_or("Default Ranking").to_string();
+        let def_name = def_rk["name"]
+            .as_str()
+            .unwrap_or("Default Ranking")
+            .to_string();
         let def_customized = db.is_default_ranking_customized()?;
 
         for ranking in parsed.rankings {
@@ -686,7 +717,9 @@ pub fn preview_toml_import(db: &Database, raw_toml: &str) -> Result<ImportPrevie
                         .and_then(|v| v.as_array())
                         .map(|arr| {
                             arr.iter()
-                                .filter_map(|x| x.as_i64().and_then(|id| qid_to_name.get(&id).cloned()))
+                                .filter_map(|x| {
+                                    x.as_i64().and_then(|id| qid_to_name.get(&id).cloned())
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -704,7 +737,9 @@ pub fn preview_toml_import(db: &Database, raw_toml: &str) -> Result<ImportPrevie
                         .and_then(|v| v.as_array())
                         .map(|arr| {
                             arr.iter()
-                                .filter_map(|x| x.as_i64().and_then(|id| qid_to_name.get(&id).cloned()))
+                                .filter_map(|x| {
+                                    x.as_i64().and_then(|id| qid_to_name.get(&id).cloned())
+                                })
                                 .collect()
                         })
                         .unwrap_or_default();
@@ -853,7 +888,10 @@ pub fn apply_toml_import(
         }
 
         let def_rk = db.get_default_ranking()?;
-        let def_name = def_rk["name"].as_str().unwrap_or("Default Ranking").to_string();
+        let def_name = def_rk["name"]
+            .as_str()
+            .unwrap_or("Default Ranking")
+            .to_string();
         let def_customized = db.is_default_ranking_customized()?;
 
         for ranking in parsed.rankings {
@@ -871,7 +909,9 @@ pub fn apply_toml_import(
                 if had_conflict {
                     if opts.override_all
                         || opts.override_ranking_names.contains(&key)
-                        || opts.override_ranking_names.contains(&def_name.to_lowercase())
+                        || opts
+                            .override_ranking_names
+                            .contains(&def_name.to_lowercase())
                     {
                         if let Some(clash) = custom_clash {
                             if let Some(cid) = clash.get("id").and_then(|v| v.as_i64()) {

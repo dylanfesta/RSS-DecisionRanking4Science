@@ -103,9 +103,7 @@ pub fn sanitize_version_dir_name(raw_version: &str) -> String {
 }
 
 fn row_str(row: &HashMap<String, Value>, key: &str) -> Option<String> {
-    row.get(key)
-        .and_then(|v| v.as_str())
-        .map(|s| s.to_string())
+    row.get(key).and_then(|v| v.as_str()).map(|s| s.to_string())
 }
 
 fn row_bool_default(row: &HashMap<String, Value>, key: &str, default: bool) -> bool {
@@ -146,18 +144,18 @@ pub fn inspect_existing_db(db_path: &Path) -> ExistingDbState {
         return ExistingDbState::MissingOrEmpty;
     }
 
-    let conn = match SqliteConn::open_existing_no_pragma(db_path) {
+    let conn = match SqliteConn::open_existing_no_pragma(db_path)
+        .or_else(|_| SqliteConn::open_readonly(db_path))
+    {
         Ok(c) => c,
         Err(err) => return ExistingDbState::CorruptOrUnreadable { error: err },
     };
 
-    let master_rows = match conn.query_rows(
-        "SELECT name FROM sqlite_master WHERE type = 'table'",
-        &[],
-    ) {
-        Ok(r) => r,
-        Err(err) => return ExistingDbState::CorruptOrUnreadable { error: err },
-    };
+    let master_rows =
+        match conn.query_rows("SELECT name FROM sqlite_master WHERE type = 'table'", &[]) {
+            Ok(r) => r,
+            Err(err) => return ExistingDbState::CorruptOrUnreadable { error: err },
+        };
 
     let table_names: Vec<String> = master_rows
         .iter()
@@ -309,10 +307,9 @@ pub fn inspect_existing_db(db_path: &Path) -> ExistingDbState {
     }
 
     if table_names.iter().any(|t| t == "rankings") {
-        if let Ok(rrows) = conn.query_rows(
-            "SELECT * FROM rankings ORDER BY position ASC, id ASC",
-            &[],
-        ) {
+        if let Ok(rrows) =
+            conn.query_rows("SELECT * FROM rankings ORDER BY position ASC, id ASC", &[])
+        {
             for r in rrows {
                 let rname = row_str(&r, "name")
                     .map(|s| s.trim().to_string())
@@ -404,8 +401,13 @@ pub fn create_versioned_backup(
         let stamp = Utc::now().format("%Y%m%d_%H%M%S").to_string();
         backup_dir = backups_root.join(format!("{}_{}", base_folder, stamp));
     }
-    std::fs::create_dir_all(&backup_dir)
-        .map_err(|e| format!("Failed to create version backup folder '{}': {}", backup_dir.display(), e))?;
+    std::fs::create_dir_all(&backup_dir).map_err(|e| {
+        format!(
+            "Failed to create version backup folder '{}': {}",
+            backup_dir.display(),
+            e
+        )
+    })?;
 
     if db_path.exists() {
         let dst_db = backup_dir.join("rss_ranking.db");

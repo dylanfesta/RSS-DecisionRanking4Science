@@ -91,42 +91,49 @@ pub fn fold_diacritics_lower(input: &str) -> String {
             'Ǌ' | 'ǋ' | 'ǌ' => out.push_str("nj"),
 
             // Precomposed Latin vowels & consonants -> ASCII lowercase
-            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ǻ' | 'ȁ' | 'ȃ'
-            | 'ȧ' | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ'
-            | 'À' | 'Á' | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' | 'Ǎ' | 'Ǻ' | 'Ȁ' | 'Ȃ'
-            | 'Ȧ' | 'Ạ' | 'Ả' | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' => {
+            'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' | 'ă' | 'ą' | 'ǎ' | 'ǻ' | 'ȁ' | 'ȃ' | 'ȧ'
+            | 'ạ' | 'ả' | 'ấ' | 'ầ' | 'ẩ' | 'ẫ' | 'ậ' | 'ắ' | 'ằ' | 'ẳ' | 'ẵ' | 'ặ' | 'À' | 'Á'
+            | 'Â' | 'Ã' | 'Ä' | 'Å' | 'Ā' | 'Ă' | 'Ą' | 'Ǎ' | 'Ǻ' | 'Ȁ' | 'Ȃ' | 'Ȧ' | 'Ạ' | 'Ả'
+            | 'Ấ' | 'Ầ' | 'Ẩ' | 'Ẫ' | 'Ậ' | 'Ắ' | 'Ằ' | 'Ẳ' | 'Ẵ' | 'Ặ' => {
                 out.push('a')
             }
             'ç' | 'ć' | 'ĉ' | 'ċ' | 'č' | 'Ç' | 'Ć' | 'Ĉ' | 'Ċ' | 'Č' => out.push('c'),
             'ď' | 'đ' | 'ð' | 'Ď' | 'Đ' | 'Ð' => out.push('d'),
-            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ȩ' | 'ẹ'
-            | 'ẻ' | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' | 'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ'
-            | 'Ė' | 'Ę' | 'Ě' | 'Ȅ' | 'Ȇ' | 'Ȩ' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ế' | 'Ề' | 'Ể' | 'Ễ'
-            | 'Ệ' => out.push('e'),
-            'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' | 'Ǧ' | 'Ǵ' => out.push('g'),
+            'è' | 'é' | 'ê' | 'ë' | 'ē' | 'ĕ' | 'ė' | 'ę' | 'ě' | 'ȅ' | 'ȇ' | 'ȩ' | 'ẹ' | 'ẻ'
+            | 'ẽ' | 'ế' | 'ề' | 'ể' | 'ễ' | 'ệ' | 'È' | 'É' | 'Ê' | 'Ë' | 'Ē' | 'Ĕ' | 'Ė' | 'Ę'
+            | 'Ě' | 'Ȅ' | 'Ȇ' | 'Ȩ' | 'Ẹ' | 'Ẻ' | 'Ẽ' | 'Ế' | 'Ề' | 'Ể' | 'Ễ' | 'Ệ' => {
+                out.push('e')
+            }
+            'ĝ' | 'ğ' | 'ġ' | 'ģ' | 'ǧ' | 'ǵ' | 'Ĝ' | 'Ğ' | 'Ġ' | 'Ģ' | 'Ǧ' | 'Ǵ' => {
+                out.push('g')
+            }
             'ĥ' | 'ħ' | 'ȟ' | 'Ĥ' | 'Ħ' | 'Ȟ' => out.push('h'),
-            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ỉ'
-            | 'ị' | 'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' | 'Ǐ' | 'Ȉ' | 'Ȋ'
-            | 'Ỉ' | 'Ị' => out.push('i'),
+            'ì' | 'í' | 'î' | 'ï' | 'ĩ' | 'ī' | 'ĭ' | 'į' | 'ı' | 'ǐ' | 'ȉ' | 'ȋ' | 'ỉ' | 'ị'
+            | 'Ì' | 'Í' | 'Î' | 'Ï' | 'Ĩ' | 'Ī' | 'Ĭ' | 'Į' | 'İ' | 'Ǐ' | 'Ȉ' | 'Ȋ' | 'Ỉ' | 'Ị' => {
+                out.push('i')
+            }
             'ĵ' | 'ǰ' | 'Ĵ' => out.push('j'),
             'ķ' | 'ǩ' | 'Ķ' | 'Ǩ' => out.push('k'),
             'ĺ' | 'ļ' | 'ľ' | 'ŀ' | 'ł' | 'Ĺ' | 'Ļ' | 'Ľ' | 'Ŀ' | 'Ł' => out.push('l'),
-            'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ǹ' | 'Ñ' | 'Ń' | 'Ņ' | 'Ň' | 'Ǹ' => out.push('n'),
-            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ǿ' | 'ȍ' | 'ȏ'
-            | 'ȫ' | 'ȭ' | 'ȯ' | 'ȱ' | 'ơ' | 'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ'
-            | 'ờ' | 'ở' | 'ỡ' | 'ợ' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő'
-            | 'Ǒ' | 'Ǿ' | 'Ȍ' | 'Ȏ' | 'Ȫ' | 'Ȭ' | 'Ȯ' | 'Ȱ' | 'Ơ' | 'Ọ' | 'Ỏ' | 'Ố' | 'Ồ'
-            | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ớ' | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => out.push('o'),
+            'ñ' | 'ń' | 'ņ' | 'ň' | 'ŉ' | 'ǹ' | 'Ñ' | 'Ń' | 'Ņ' | 'Ň' | 'Ǹ' => {
+                out.push('n')
+            }
+            'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' | 'ŏ' | 'ő' | 'ǒ' | 'ǿ' | 'ȍ' | 'ȏ' | 'ȫ'
+            | 'ȭ' | 'ȯ' | 'ȱ' | 'ơ' | 'ọ' | 'ỏ' | 'ố' | 'ồ' | 'ổ' | 'ỗ' | 'ộ' | 'ớ' | 'ờ' | 'ở'
+            | 'ỡ' | 'ợ' | 'Ò' | 'Ó' | 'Ô' | 'Õ' | 'Ö' | 'Ø' | 'Ō' | 'Ŏ' | 'Ő' | 'Ǒ' | 'Ǿ' | 'Ȍ'
+            | 'Ȏ' | 'Ȫ' | 'Ȭ' | 'Ȯ' | 'Ȱ' | 'Ơ' | 'Ọ' | 'Ỏ' | 'Ố' | 'Ồ' | 'Ổ' | 'Ỗ' | 'Ộ' | 'Ớ'
+            | 'Ờ' | 'Ở' | 'Ỡ' | 'Ợ' => out.push('o'),
             'ŕ' | 'ŗ' | 'ř' | 'ȑ' | 'ȓ' | 'Ŕ' | 'Ŗ' | 'Ř' | 'Ȑ' | 'Ȓ' => out.push('r'),
             'ś' | 'ŝ' | 'ş' | 'š' | 'ș' | 'Ś' | 'Ŝ' | 'Ş' | 'Š' | 'Ș' => out.push('s'),
             'ţ' | 'ť' | 'ŧ' | 'ț' | 'Ţ' | 'Ť' | 'Ŧ' | 'Ț' => out.push('t'),
-            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ȕ' | 'ȗ'
-            | 'ư' | 'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' | 'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ'
-            | 'Ū' | 'Ŭ' | 'Ů' | 'Ű' | 'Ų' | 'Ǔ' | 'Ȕ' | 'Ȗ' | 'Ư' | 'Ụ' | 'Ủ' | 'Ứ' | 'Ừ'
-            | 'Ử' | 'Ữ' | 'Ự' => out.push('u'),
+            'ù' | 'ú' | 'û' | 'ü' | 'ũ' | 'ū' | 'ŭ' | 'ů' | 'ű' | 'ų' | 'ǔ' | 'ȕ' | 'ȗ' | 'ư'
+            | 'ụ' | 'ủ' | 'ứ' | 'ừ' | 'ử' | 'ữ' | 'ự' | 'Ù' | 'Ú' | 'Û' | 'Ü' | 'Ũ' | 'Ū' | 'Ŭ'
+            | 'Ů' | 'Ű' | 'Ų' | 'Ǔ' | 'Ȕ' | 'Ȗ' | 'Ư' | 'Ụ' | 'Ủ' | 'Ứ' | 'Ừ' | 'Ử' | 'Ữ' | 'Ự' => {
+                out.push('u')
+            }
             'ŵ' | 'ẁ' | 'ẃ' | 'ẅ' | 'Ŵ' | 'Ẁ' | 'Ẃ' | 'Ẅ' => out.push('w'),
-            'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' | 'Ý' | 'Ÿ' | 'Ŷ' | 'Ȳ' | 'Ỳ'
-            | 'Ỵ' | 'Ỷ' | 'Ỹ' => out.push('y'),
+            'ý' | 'ÿ' | 'ŷ' | 'ȳ' | 'ỳ' | 'ỵ' | 'ỷ' | 'ỹ' | 'Ý' | 'Ÿ' | 'Ŷ' | 'Ȳ' | 'Ỳ' | 'Ỵ'
+            | 'Ỷ' | 'Ỹ' => out.push('y'),
             'ź' | 'ż' | 'ž' | 'Ź' | 'Ż' | 'Ž' => out.push('z'),
             other => {
                 for lc in other.to_lowercase() {
@@ -341,9 +348,7 @@ where
                 Some(BoolToken::Or) => {
                     Err("Operator 'OR' is missing a left-hand term.".to_string())
                 }
-                Some(BoolToken::Not) => {
-                    Err("Operator 'NOT' is missing a term.".to_string())
-                }
+                Some(BoolToken::Not) => Err("Operator 'NOT' is missing a term.".to_string()),
                 Some(BoolToken::Leaf(raw)) => {
                     let built = (self.build_leaf)(raw)?;
                     Ok(TextExpr::Leaf(built))
@@ -911,7 +916,10 @@ fn split_comma_author_segment(raw_parts: &[&str], all_and_segments_two_part: boo
                         || looks_like_given_name_segment(next, false)));
 
             // Alternating `Surname, Initials`: e.g. `Doe, J., van Dijk, E. C. W., Müller, S.`
-            if cur_is_surname_chunk && cur_can_start_inverted_pair && looks_like_initials_segment(next) {
+            if cur_is_surname_chunk
+                && cur_can_start_inverted_pair
+                && looks_like_initials_segment(next)
+            {
                 merged.push(format!("{cur}, {next}"));
                 idx += 2;
                 continue;
@@ -922,7 +930,8 @@ fn split_comma_author_segment(raw_parts: &[&str], all_and_segments_two_part: boo
             //   across 2+ author lists while never merging `First Last, First Last` ("Di Zhang, Jane Doe").
             // - A multi-word particle surname ("van Dijk, Emma Clara") allows multi-word given names
             //   when disambiguated by `and`/`&` or a lowercase particle prefix ("van ").
-            let allow_multi_given = cur_word_count == 1 || all_and_segments_two_part || cur_starts_lower;
+            let allow_multi_given =
+                cur_word_count == 1 || all_and_segments_two_part || cur_starts_lower;
             if cur_is_surname_chunk
                 && !cur_first_clean.is_empty()
                 && cur_can_start_inverted_pair
@@ -1050,9 +1059,7 @@ fn clean_author_subword(raw: &str, allow_wildcard: bool) -> String {
     let folded = fold_diacritics_lower(raw);
     folded
         .chars()
-        .filter(|&c| {
-            (c.is_alphabetic() && !matches!(c, 'ª' | 'º')) || (allow_wildcard && c == '*')
-        })
+        .filter(|&c| (c.is_alphabetic() && !matches!(c, 'ª' | 'º')) || (allow_wildcard && c == '*'))
         .collect()
 }
 
@@ -1084,13 +1091,12 @@ fn parse_standard_first_middle_last(trimmed: &str) -> Option<ParsedCandidateAuth
 
     // Handle trailing Jr./Sr./III so surname remains the actual surname
     let last_folded = clean_author_subword(ws[ws.len() - 1], false);
-    let effective_ws = if ws.len() >= 3
-        && matches!(last_folded.as_str(), "jr" | "sr" | "ii" | "iii" | "iv")
-    {
-        &ws[..ws.len() - 1]
-    } else {
-        &ws[..]
-    };
+    let effective_ws =
+        if ws.len() >= 3 && matches!(last_folded.as_str(), "jr" | "sr" | "ii" | "iii" | "iv") {
+            &ws[..ws.len() - 1]
+        } else {
+            &ws[..]
+        };
 
     // Include lowercase nobility particles immediately before the surname ("Emma C. W. van Dijk",
     // "Laura de Vries") as part of `surname_part` while keeping at least `effective_ws[0]` as given name.
@@ -1152,14 +1158,12 @@ fn parse_candidate_author_variants(
     // Check 2-word comma-less case: PubMed "Doe JM" / "Doe J" vs European "Mei LI" / "Jane DOE"
     let ws_parts: Vec<&str> = trimmed.split_whitespace().collect();
     if ws_parts.len() == 2 {
-        let second_clean: String = ws_parts[1]
-            .chars()
-            .filter(|c| c.is_alphabetic())
-            .collect();
+        let second_clean: String = ws_parts[1].chars().filter(|c| c.is_alphabetic()).collect();
         let first_has_lower = ws_parts[0].chars().any(|c| c.is_lowercase());
         let second_len = second_clean.chars().count();
-        let second_all_upper =
-            !second_clean.is_empty() && second_len <= 3 && second_clean.chars().all(|c| c.is_uppercase());
+        let second_all_upper = !second_clean.is_empty()
+            && second_len <= 3
+            && second_clean.chars().all(|c| c.is_uppercase());
 
         if first_has_lower && second_all_upper {
             let is_unambiguous_pubmed = ws_parts[1].contains('.') || second_len == 1;
@@ -1178,7 +1182,9 @@ fn parse_candidate_author_variants(
                 return pubmed_cand.into_iter().collect();
             }
             if hint == TwoWordUpperHint::GivenUpperSurname {
-                return parse_standard_first_middle_last(trimmed).into_iter().collect();
+                return parse_standard_first_middle_last(trimmed)
+                    .into_iter()
+                    .collect();
             }
             // Isolated 2-3 char uppercase second word ("Doe JM" vs "Mei LI"): accept either convention
             let mut both: Vec<ParsedCandidateAuthor> = pubmed_cand.into_iter().collect();
@@ -1191,7 +1197,9 @@ fn parse_candidate_author_variants(
         }
     }
 
-    parse_standard_first_middle_last(trimmed).into_iter().collect()
+    parse_standard_first_middle_last(trimmed)
+        .into_iter()
+        .collect()
 }
 
 pub fn parse_candidate_author(raw_author: &str) -> Option<ParsedCandidateAuthor> {
@@ -1343,9 +1351,7 @@ pub fn author_pattern_matches_candidate(
     // Single-token query (e.g. "Doe", "Muller", "Ross*"): match any name token (especially surname)
     if q.len() == 1 {
         let qt = &q[0];
-        return c
-            .iter()
-            .any(|ct| wildcard_match(qt, &ct.text));
+        return c.iter().any(|ct| wildcard_match(qt, &ct.text));
     }
 
     if q.len() > c.len() {
@@ -1378,8 +1384,13 @@ pub fn author_pattern_matches_candidate(
             }
             let allow_q_init = qi > 0 || !has_given_tokens || !c[idx].is_surname_part;
             let allow_cand_init = (qi > 0 || idx == 0) && !c[idx].is_surname_part;
-            if author_token_matches(&q[qi], &c[idx].text, is_last_q, allow_q_init, allow_cand_init)
-                && match_subseq(q, c, has_given_tokens, qi + 1, idx + 1)
+            if author_token_matches(
+                &q[qi],
+                &c[idx].text,
+                is_last_q,
+                allow_q_init,
+                allow_cand_init,
+            ) && match_subseq(q, c, has_given_tokens, qi + 1, idx + 1)
             {
                 return true;
             }
@@ -1416,7 +1427,10 @@ fn lex_author_query(query_str: &str) -> Result<Vec<BoolToken<String>>, String> {
         // Semicolons or newlines act as explicit OR separators between authors
         if ch == ';' || ch == '\n' {
             flush_name(&mut current_name_words, &mut out);
-            if matches!(out.last(), Some(BoolToken::Leaf(_)) | Some(BoolToken::RParen)) {
+            if matches!(
+                out.last(),
+                Some(BoolToken::Leaf(_)) | Some(BoolToken::RParen)
+            ) {
                 out.push(BoolToken::Or);
             }
             i += 1;
@@ -1483,7 +1497,10 @@ fn lex_author_query(query_str: &str) -> Result<Vec<BoolToken<String>>, String> {
         }
         let word: String = chars[start..i].iter().collect();
         let has_left_operand = !current_name_words.is_empty()
-            || matches!(out.last(), Some(BoolToken::Leaf(_)) | Some(BoolToken::RParen));
+            || matches!(
+                out.last(),
+                Some(BoolToken::Leaf(_)) | Some(BoolToken::RParen)
+            );
         match word.to_ascii_lowercase().as_str() {
             "and" => {
                 flush_name(&mut current_name_words, &mut out);
@@ -1671,10 +1688,7 @@ pub fn evaluate_text_query_on_entry(entry: &Value, query: &Value) -> Result<Valu
                 if out.matched_terms.is_empty() {
                     format!("Match ({where_label})")
                 } else {
-                    format!(
-                        "Match ({where_label}: {})",
-                        out.matched_terms.join(", ")
-                    )
+                    format!("Match ({where_label}: {})", out.matched_terms.join(", "))
                 }
             } else {
                 "No match".to_string()
@@ -1774,7 +1788,10 @@ mod tests {
         assert_eq!(fold_diacritics_lower("Mu\u{0308}ller"), "muller");
         assert_eq!(fold_diacritics_lower("Muller"), "muller");
         assert_eq!(fold_diacritics_lower("Éva Kovács"), "eva kovacs");
-        assert_eq!(fold_diacritics_lower("E\u{0301}va Kova\u{0301}cs"), "eva kovacs");
+        assert_eq!(
+            fold_diacritics_lower("E\u{0301}va Kova\u{0301}cs"),
+            "eva kovacs"
+        );
         assert_eq!(fold_diacritics_lower("Łucja Nowak"), "lucja nowak");
         assert_eq!(fold_diacritics_lower("Freja Sørensen"), "freja sorensen");
         assert_eq!(fold_diacritics_lower("Klara Weiß"), "klara weiss");
@@ -1783,7 +1800,8 @@ mod tests {
 
     #[test]
     fn test_author_matching_variants_and_cross_author_isolation() {
-        let authors = "Claire Martin, Jane M. Doe, Sofia Müller, Lucía García-López, Sarah O’Connor";
+        let authors =
+            "Claire Martin, Jane M. Doe, Sofia Müller, Lucía García-López, Sarah O’Connor";
 
         for matching in [
             "Doe",
@@ -1815,10 +1833,10 @@ mod tests {
         }
 
         for non_matching in [
-            "C Doe",            // Must NOT mix Claire's 'C' with Jane Doe's 'Doe'!
-            "L Doe",            // Must NOT mix Lucía's 'L' with Doe!
-            "Julia Doe",        // Different first name
-            "Jane Marie",       // Middle name is not surname (when surname is Doe)
+            "C Doe",      // Must NOT mix Claire's 'C' with Jane Doe's 'Doe'!
+            "L Doe",      // Must NOT mix Lucía's 'L' with Doe!
+            "Julia Doe",  // Different first name
+            "Jane Marie", // Middle name is not surname (when surname is Doe)
             "Martin AND Nonexistent",
             "J Doe AND NOT Sofia Muller",
         ] {
@@ -1832,17 +1850,31 @@ mod tests {
 
         // PubMed initials format ("Doe JM, Müller S") and semicolon format ("Doe, Jane; Müller, Sofia")
         let pubmed_authors = "Doe JM, Müller S";
-        assert!(evaluate_author_query(&parse_author_query("J Doe").unwrap(), pubmed_authors).matched);
-        assert!(evaluate_author_query(&parse_author_query("J.M. Doe").unwrap(), pubmed_authors).matched);
-        assert!(evaluate_author_query(&parse_author_query("S Muller").unwrap(), pubmed_authors).matched);
+        assert!(
+            evaluate_author_query(&parse_author_query("J Doe").unwrap(), pubmed_authors).matched
+        );
+        assert!(
+            evaluate_author_query(&parse_author_query("J.M. Doe").unwrap(), pubmed_authors).matched
+        );
+        assert!(
+            evaluate_author_query(&parse_author_query("S Muller").unwrap(), pubmed_authors).matched
+        );
 
         let semi_authors = "Doe, Jane; Müller, Sofia";
-        assert!(evaluate_author_query(&parse_author_query("Jane Doe").unwrap(), semi_authors).matched);
-        assert!(evaluate_author_query(&parse_author_query("Sofia Muller").unwrap(), semi_authors).matched);
+        assert!(
+            evaluate_author_query(&parse_author_query("Jane Doe").unwrap(), semi_authors).matched
+        );
+        assert!(
+            evaluate_author_query(&parse_author_query("Sofia Muller").unwrap(), semi_authors)
+                .matched
+        );
 
         // Quoted author whose given name collides with boolean keyword ("Or Levy")
         let levy_authors = "Or Levy, Mario Rossi";
-        assert!(evaluate_author_query(&parse_author_query("\"Or Levy\"").unwrap(), levy_authors).matched);
+        assert!(
+            evaluate_author_query(&parse_author_query("\"Or Levy\"").unwrap(), levy_authors)
+                .matched
+        );
     }
 
     #[test]
@@ -1881,8 +1913,12 @@ mod tests {
         // Prefix wildcard `neur*` must NOT match internal substring `aneurysm`
         let med_expr = parse_title_abstract_query("neur*").unwrap();
         assert!(
-            !evaluate_title_abstract_query(&med_expr, "Cerebral Aneurysm Repair", "Vascular surgery.")
-                .matched
+            !evaluate_title_abstract_query(
+                &med_expr,
+                "Cerebral Aneurysm Repair",
+                "Vascular surgery."
+            )
+            .matched
         );
 
         // Syntax validation catches errors cleanly
@@ -1979,22 +2015,21 @@ mod tests {
         // Group/consortium prefix before `First Last` must not merge into a bogus surname
         let group_authors = "Consortium, Jane Doe, Sofia Müller";
         assert!(
-            evaluate_author_query(&parse_author_query("Jane Doe").unwrap(), group_authors)
-                .matched
+            evaluate_author_query(&parse_author_query("Jane Doe").unwrap(), group_authors).matched
         );
         assert!(
-            !evaluate_author_query(&parse_author_query("Jane Consortium").unwrap(), group_authors)
-                .matched
+            !evaluate_author_query(
+                &parse_author_query("Jane Consortium").unwrap(),
+                group_authors
+            )
+            .matched
         );
 
         // Names containing "and" as a substring (e.g. Miranda Sanders, Amanda Holland) stay intact
         let substring_and = "Miranda Sanders and Amanda Holland";
         assert_eq!(
             split_author_list(substring_and),
-            vec![
-                "Miranda Sanders".to_string(),
-                "Amanda Holland".to_string()
-            ]
+            vec!["Miranda Sanders".to_string(), "Amanda Holland".to_string()]
         );
     }
 
@@ -2021,9 +2056,15 @@ mod tests {
 
         // 2. Multi-line XML line-wrapped comma/semicolon lists must still split commas cleanly
         let wrapped = "Jane Doe, Claire Martin,\nSofia Müller";
-        assert!(evaluate_author_query(&parse_author_query("Claire Martin").unwrap(), wrapped).matched);
-        assert!(evaluate_author_query(&parse_author_query("Sofia Muller").unwrap(), wrapped).matched);
-        assert!(!evaluate_author_query(&parse_author_query("Claire Doe").unwrap(), wrapped).matched);
+        assert!(
+            evaluate_author_query(&parse_author_query("Claire Martin").unwrap(), wrapped).matched
+        );
+        assert!(
+            evaluate_author_query(&parse_author_query("Sofia Muller").unwrap(), wrapped).matched
+        );
+        assert!(
+            !evaluate_author_query(&parse_author_query("Claire Doe").unwrap(), wrapped).matched
+        );
 
         let wrapped_last_first = "Doe,\nJane and Müller,\nSofia";
         assert!(
@@ -2037,8 +2078,11 @@ mod tests {
                 .matched
         );
         assert!(
-            evaluate_author_query(&parse_author_query("Sofia Muller").unwrap(), newline_delimited)
-                .matched
+            evaluate_author_query(
+                &parse_author_query("Sofia Muller").unwrap(),
+                newline_delimited
+            )
+            .matched
         );
 
         // 3. 3+ authors in `Last, First Middle` order without `and` between every pair
@@ -2057,8 +2101,11 @@ mod tests {
                 split_author_list(multi_given_list)
             );
             assert!(
-                evaluate_author_query(&parse_author_query("Sofia Muller").unwrap(), multi_given_list)
-                    .matched
+                evaluate_author_query(
+                    &parse_author_query("Sofia Muller").unwrap(),
+                    multi_given_list
+                )
+                .matched
             );
         }
 
@@ -2075,13 +2122,18 @@ mod tests {
                 .matched
         );
         assert!(
-            evaluate_author_query(&parse_author_query("Jane Doe").unwrap(), single_letter_surname)
-                .matched
+            evaluate_author_query(
+                &parse_author_query("Jane Doe").unwrap(),
+                single_letter_surname
+            )
+            .matched
         );
 
         let euro_caps = "Mei LI, Elena ROSSI";
         assert!(evaluate_author_query(&parse_author_query("Mei Li").unwrap(), euro_caps).matched);
-        assert!(evaluate_author_query(&parse_author_query("Elena Rossi").unwrap(), euro_caps).matched);
+        assert!(
+            evaluate_author_query(&parse_author_query("Elena Rossi").unwrap(), euro_caps).matched
+        );
         assert!(!evaluate_author_query(&parse_author_query("L Mei").unwrap(), euro_caps).matched);
 
         // 5. RSS 2.0 `email (Name)`, arXiv `(Institution, City)` affiliations, `[1,2]` brackets,
@@ -2107,12 +2159,14 @@ mod tests {
                 "Expected 'Sofia Muller' to match '{rss_authors}'"
             );
             assert!(
-                !evaluate_author_query(&parse_author_query("Jane University").unwrap(), rss_authors)
-                    .matched
+                !evaluate_author_query(
+                    &parse_author_query("Jane University").unwrap(),
+                    rss_authors
+                )
+                .matched
             );
             assert!(
-                !evaluate_author_query(&parse_author_query("B Doe").unwrap(), rss_authors)
-                    .matched
+                !evaluate_author_query(&parse_author_query("B Doe").unwrap(), rss_authors).matched
             );
         }
 
@@ -2123,8 +2177,7 @@ mod tests {
                     .matched
             );
             assert!(
-                !evaluate_author_query(&parse_author_query("V Dijk").unwrap(), nob_authors)
-                    .matched,
+                !evaluate_author_query(&parse_author_query("V Dijk").unwrap(), nob_authors).matched,
                 "Expected 'V Dijk' NOT to match '{nob_authors}'"
             );
         }

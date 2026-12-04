@@ -22,7 +22,7 @@ Run the local `./rss-dr4s` CLI helper in this folder to view all currently confi
 
 ## 2. Test / Preview a Feed URL Before Adding
 
-Whenever the user provides a journal name or RSS URL, test it first to verify that it returns valid RSS/Atom/RDF XML and to inspect the detected journal title and sample entries:
+Whenever the user provides a journal name or RSS URL, test it first to verify that it returns valid RSS/Atom/RDF XML and to inspect the detected journal title and sample entries. Because `feeds test` and `feeds add --test` make live HTTP/HTTPS requests (automatically honoring `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`/`NO_PROXY` and custom CA bundles via `SSL_CERT_FILE`/`CURL_CA_BUNDLE`/system trust stores), run them outside network-blocking sandboxes:
 
 ```bash
 ./rss-dr4s feeds test --url "<RSS_URL>" --max-entries 5
@@ -60,6 +60,8 @@ Remove a feed by its `--url` or numeric `--id`:
 ./rss-dr4s feeds remove --url "https://www.nature.com/neuro.rss"
 ```
 
-## 5. Validation Step
+## 5. Validation & Next Step
 
-After adding or modifying feeds, run `./rss-dr4s feeds list` and confirm the feed appears in the JSON output with `"enabled": true`.
+After adding or modifying feeds:
+1. Run `./rss-dr4s feeds list` and confirm the feed appears in the JSON output with `"enabled": true`.
+2. If the user also wants to fetch and rank new papers from the feed right away, use the `refresh-and-rank` skill (`./rss-dr4s refresh --format markdown`).

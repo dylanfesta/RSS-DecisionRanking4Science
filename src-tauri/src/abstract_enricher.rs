@@ -241,7 +241,12 @@ pub fn extract_identifiers_from_parts(parts: &[&str]) -> (Option<String>, Option
 
     if doi.is_none() {
         if let Some(ref aid) = arxiv_id {
-            if aid.chars().next().map(|c| c.is_ascii_digit()).unwrap_or(false) {
+            if aid
+                .chars()
+                .next()
+                .map(|c| c.is_ascii_digit())
+                .unwrap_or(false)
+            {
                 doi = Some(format!("10.48550/arXiv.{aid}"));
             }
         }
@@ -304,10 +309,7 @@ pub fn clean_abstract_markup(raw: &str) -> String {
 
     let joined = lines.join("\n").trim().to_string();
     let stripped = lead_punct_re.replace(&joined, "").into_owned();
-    lead_upper_re
-        .replace(&stripped, "$1")
-        .trim()
-        .to_string()
+    lead_upper_re.replace(&stripped, "$1").trim().to_string()
 }
 
 pub fn reconstruct_openalex_abstract(inverted_index: &Value) -> Option<String> {
@@ -409,8 +411,8 @@ pub fn strip_rss_boilerplate_for_check(raw: &str) -> String {
         )
         .unwrap()
     });
-    let arxiv_re =
-        ARXIV_LINE_RE.get_or_init(|| Regex::new(r"(?i)^arxiv:\S+\s+announce type:\s*\S+$").unwrap());
+    let arxiv_re = ARXIV_LINE_RE
+        .get_or_init(|| Regex::new(r"(?i)^arxiv:\S+\s+announce type:\s*\S+$").unwrap());
     let kv_re = KV_META_LINE_RE.get_or_init(|| {
         Regex::new(
             r"(?i)^(?:doi|pmid|pmcid|url|link|published(?: online)?|publication date|authors?|source)\s*:\s*.+$",
@@ -454,8 +456,7 @@ pub fn strip_rss_boilerplate_for_check(raw: &str) -> String {
     let lower = trimmed.to_ascii_lowercase();
     if matches!(
         lower.as_str(),
-        ""
-            | "no abstract"
+        "" | "no abstract"
             | "no abstract."
             | "no abstract available"
             | "no abstract available."
@@ -549,7 +550,11 @@ pub fn is_rss_editorial_standfirst(raw: &str) -> bool {
     });
 
     let cleaned = clean_abstract_markup(trimmed);
-    let first_line = cleaned.lines().map(str::trim).find(|l| !l.is_empty()).unwrap_or("");
+    let first_line = cleaned
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty())
+        .unwrap_or("");
     let effective = strip_rss_boilerplate_for_check(trimmed);
     let words = count_words(&effective);
 
@@ -633,7 +638,12 @@ fn is_local_or_reserved_example(feed_url: &str, link: &str, doi: &str) -> bool {
     if d.starts_with("10.1000/") || d.starts_with("10.5555/") {
         return true;
     }
-    for reserved in ["//example.org", "//www.example.org", "//example.com", "//www.example.com"] {
+    for reserved in [
+        "//example.org",
+        "//www.example.org",
+        "//example.com",
+        "//www.example.com",
+    ] {
         if l.contains(reserved) || f.contains(reserved) {
             return true;
         }
@@ -716,7 +726,12 @@ async fn fetch_crossref_abstract(
 
     if let Some(d) = doi.filter(|s| !s.is_empty()) {
         let url = format!("{}/works/{}", base, encode_doi_path(d));
-        if let Ok(resp) = client.get(&url).header("Accept", "application/json").send().await {
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<Value>().await {
                     let raw_abs = val
@@ -741,7 +756,12 @@ async fn fetch_crossref_abstract(
         base,
         percent_encode_component(title)
     );
-    let Ok(resp) = client.get(&url).header("Accept", "application/json").send().await else {
+    let Ok(resp) = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    else {
         return (None, None);
     };
     if !resp.status().is_success() {
@@ -796,7 +816,12 @@ async fn fetch_openalex_abstract(
             base,
             encode_doi_path(d)
         );
-        if let Ok(resp) = client.get(&url).header("Accept", "application/json").send().await {
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<Value>().await {
                     let abs = val
@@ -818,7 +843,12 @@ async fn fetch_openalex_abstract(
         base,
         percent_encode_component(title)
     );
-    let Ok(resp) = client.get(&url).header("Accept", "application/json").send().await else {
+    let Ok(resp) = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    else {
         return (None, None);
     };
     if !resp.status().is_success() {
@@ -857,8 +887,7 @@ async fn wait_pubmed_rate_limit(is_loopback: bool) {
     if is_loopback {
         return;
     }
-    let mtx =
-        PUBMED_NEXT_SLOT.get_or_init(|| tokio::sync::Mutex::new(tokio::time::Instant::now()));
+    let mtx = PUBMED_NEXT_SLOT.get_or_init(|| tokio::sync::Mutex::new(tokio::time::Instant::now()));
     let sleep_until = {
         let mut next = mtx.lock().await;
         let now = tokio::time::Instant::now();
@@ -882,11 +911,10 @@ pub fn parse_pubmed_efetch_xml(xml_str: &str, require_title_match: Option<&str>)
         .get_or_init(|| Regex::new(r"(?is)<ArticleTitle\b[^>]*>(.*?)</ArticleTitle>").unwrap());
     let abs_block_re = ABSTRACT_BLOCK_RE
         .get_or_init(|| Regex::new(r"(?is)<Abstract\b[^>]*>(.*?)</Abstract>").unwrap());
-    let abs_text_re = ABSTRACT_TEXT_RE.get_or_init(|| {
-        Regex::new(r"(?is)<AbstractText\b([^>]*)>(.*?)</AbstractText>").unwrap()
-    });
-    let label_re = LABEL_ATTR_RE
-        .get_or_init(|| Regex::new(r#"(?i)\bLabel\s*=\s*["']([^"']+)["']"#).unwrap());
+    let abs_text_re = ABSTRACT_TEXT_RE
+        .get_or_init(|| Regex::new(r"(?is)<AbstractText\b([^>]*)>(.*?)</AbstractText>").unwrap());
+    let label_re =
+        LABEL_ATTR_RE.get_or_init(|| Regex::new(r#"(?i)\bLabel\s*=\s*["']([^"']+)["']"#).unwrap());
 
     for art_caps in art_re.captures_iter(xml_str) {
         let Some(art_body) = art_caps.get(1).map(|m| m.as_str()) else {
@@ -933,7 +961,11 @@ pub fn parse_pubmed_efetch_xml(xml_str: &str, require_title_match: Option<&str>)
                     )
                     && !cleaned_seg.to_ascii_lowercase().starts_with(&lbl_low)
                 {
-                    parts.push(format!("{}: {}", lbl_raw.trim_end_matches(':'), cleaned_seg));
+                    parts.push(format!(
+                        "{}: {}",
+                        lbl_raw.trim_end_matches(':'),
+                        cleaned_seg
+                    ));
                     continue;
                 }
             }
@@ -1029,7 +1061,12 @@ async fn fetch_europepmc_abstract(
             base,
             percent_encode_component(&query)
         );
-        if let Ok(resp) = client.get(&url).header("Accept", "application/json").send().await {
+        if let Ok(resp) = client
+            .get(&url)
+            .header("Accept", "application/json")
+            .send()
+            .await
+        {
             if resp.status().is_success() {
                 if let Ok(val) = resp.json::<Value>().await {
                     if let Some(abs) = val
@@ -1061,7 +1098,12 @@ async fn fetch_europepmc_abstract(
         base,
         percent_encode_component(&query)
     );
-    let resp = client.get(&url).header("Accept", "application/json").send().await.ok()?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -1102,7 +1144,12 @@ async fn fetch_semanticscholar_abstract(
     };
 
     let url = format!("{}/paper/{}?fields=title,abstract", base, paper_id);
-    let resp = client.get(&url).header("Accept", "application/json").send().await.ok()?;
+    let resp = client
+        .get(&url)
+        .header("Accept", "application/json")
+        .send()
+        .await
+        .ok()?;
     if !resp.status().is_success() {
         return None;
     }
@@ -1114,13 +1161,7 @@ async fn fetch_semanticscholar_abstract(
 }
 
 fn is_loopback_url(u: &str) -> bool {
-    let l = u.trim().to_ascii_lowercase();
-    l.starts_with("http://127.0.0.1")
-        || l.starts_with("https://127.0.0.1")
-        || l.starts_with("http://localhost")
-        || l.starts_with("https://localhost")
-        || l.starts_with("http://[::1]")
-        || l.starts_with("https://[::1]")
+    crate::http_client::is_loopback_url(u)
 }
 
 fn find_html_tag_end(s: &str, start: usize) -> Option<usize> {
@@ -1451,7 +1492,11 @@ fn extract_html_meta_content(
     None
 }
 
-fn find_json_ld_article_text(val: &Value, field: &str, require_article_ctx: bool) -> Option<String> {
+fn find_json_ld_article_text(
+    val: &Value,
+    field: &str,
+    require_article_ctx: bool,
+) -> Option<String> {
     match val {
         Value::Object(map) => {
             let is_article_type = map
@@ -1560,51 +1605,43 @@ pub fn extract_abstract_from_article_html(html: &str) -> Option<(String, bool)> 
     let lower_ascii = html.to_ascii_lowercase();
 
     // 1. Springer Nature / Nature / BMC `#Abs1-content` (pure <p> abstract without standfirst!)
-    if let Some(inner) = extract_balanced_html_element(
-        html,
-        &lower_ascii,
-        &["div", "section"],
-        |_tag, attrs| attr_equals_lower(attrs, "id", "abs1-content"),
-    ) {
+    if let Some(inner) =
+        extract_balanced_html_element(html, &lower_ascii, &["div", "section"], |_tag, attrs| {
+            attr_equals_lower(attrs, "id", "abs1-content")
+        })
+    {
         if let Some(cleaned) = clean_html_abstract_container(&inner) {
             return Some((cleaned, true));
         }
     }
 
     // 2. Nature / Springer `<section data-title="Abstract">`
-    if let Some(inner) = extract_balanced_html_element(
-        html,
-        &lower_ascii,
-        &["section", "div"],
-        |_tag, attrs| attr_equals_lower(attrs, "data-title", "abstract"),
-    ) {
+    if let Some(inner) =
+        extract_balanced_html_element(html, &lower_ascii, &["section", "div"], |_tag, attrs| {
+            attr_equals_lower(attrs, "data-title", "abstract")
+        })
+    {
         if let Some(cleaned) = clean_html_abstract_container(&inner) {
             return Some((cleaned, true));
         }
     }
 
     // 3. Semantic `role="doc-abstract"` or `itemprop="abstract"` (Science, Wiley, JATS HTML)
-    if let Some(inner) = extract_balanced_html_element(
-        html,
-        &lower_ascii,
-        &["section", "div"],
-        |_tag, attrs| {
+    if let Some(inner) =
+        extract_balanced_html_element(html, &lower_ascii, &["section", "div"], |_tag, attrs| {
             attr_equals_lower(attrs, "role", "doc-abstract")
                 || attr_equals_lower(attrs, "itemprop", "abstract")
                 || attr_equals_lower(attrs, "property", "abstract")
-        },
-    ) {
+        })
+    {
         if let Some(cleaned) = clean_html_abstract_container(&inner) {
             return Some((cleaned, true));
         }
     }
 
     // 4. Publisher-specific abstract containers (Cell/Elsevier, Wiley, ACS, bioRxiv, PNAS, eLife, PLOS, Oxford)
-    if let Some(inner) = extract_balanced_html_element(
-        html,
-        &lower_ascii,
-        &["section", "div"],
-        |_tag, attrs| {
+    if let Some(inner) =
+        extract_balanced_html_element(html, &lower_ascii, &["section", "div"], |_tag, attrs| {
             attr_equals_lower(attrs, "id", "abstracts")
                 || attr_has_tokens_lower(attrs, "class", &["abstract", "author"])
                 || attr_has_tokens_lower(attrs, "class", &["article-section__abstract"])
@@ -1613,8 +1650,8 @@ pub fn extract_abstract_from_article_html(html: &str) -> Option<(String, bool)> 
                 || attr_has_tokens_lower(attrs, "class", &["section", "abstract"])
                 || attr_equals_lower(attrs, "id", "abstract")
                 || attr_equals_lower(attrs, "id", "abs1")
-        },
-    ) {
+        })
+    {
         if let Some(cleaned) = clean_html_abstract_container(&inner) {
             return Some((cleaned, true));
         }
@@ -1656,7 +1693,8 @@ async fn fetch_publisher_html_abstract(
     {
         let link_lower = trimmed_link.to_ascii_lowercase();
         // If the link is a generic doi.org URL for a 10.1038 Nature DOI, try direct nature.com first
-        if (link_lower.contains("://doi.org/10.1038/") || link_lower.contains("://dx.doi.org/10.1038/"))
+        if (link_lower.contains("://doi.org/10.1038/")
+            || link_lower.contains("://dx.doi.org/10.1038/"))
             && !uses_loopback
         {
             if let Some(d) = doi.filter(|s| s.to_ascii_lowercase().starts_with("10.1038/")) {
@@ -1799,7 +1837,9 @@ async fn enrich_single_entry(
     let (inferred_doi, inferred_arxiv) =
         extract_identifiers_from_parts(&[&link, &existing_summary, &feed_url]);
     let mut doi = initial_doi.filter(|s| !s.is_empty()).or(inferred_doi);
-    let arxiv_id = initial_arxiv_id.filter(|s| !s.is_empty()).or(inferred_arxiv);
+    let arxiv_id = initial_arxiv_id
+        .filter(|s| !s.is_empty())
+        .or(inferred_arxiv);
 
     if !endpoints.allow_local_or_example_urls
         && is_local_or_reserved_example(&feed_url, &link, doi.as_deref().unwrap_or(""))
@@ -1830,11 +1870,10 @@ async fn enrich_single_entry(
 
         // Concise real abstract (e.g. 2-sentence or <40-word abstract on a short Nature paper):
         // record as best fallback while allowing subsequent sources a chance to find a fuller version.
-        let qualifies_as_fallback = (authoritative
-            && cand_words >= 18
-            && (orig_is_standfirst || cand_words > orig_words))
-            || (orig_is_standfirst && cand_words >= 25 && cand_words > orig_words)
-            || (!orig_is_standfirst && cand_words >= 25 && cand_words >= orig_words + 8);
+        let qualifies_as_fallback =
+            (authoritative && cand_words >= 18 && (orig_is_standfirst || cand_words > orig_words))
+                || (orig_is_standfirst && cand_words >= 25 && cand_words > orig_words)
+                || (!orig_is_standfirst && cand_words >= 25 && cand_words >= orig_words + 8);
 
         if qualifies_as_fallback {
             let replace_best = match &best_fallback {
@@ -1902,13 +1941,9 @@ async fn enrich_single_entry(
 
     // 6. Semantic Scholar Graph API
     {
-        let cand = fetch_semanticscholar_abstract(
-            client,
-            endpoints,
-            doi.as_deref(),
-            arxiv_id.as_deref(),
-        )
-        .await;
+        let cand =
+            fetch_semanticscholar_abstract(client, endpoints, doi.as_deref(), arxiv_id.as_deref())
+                .await;
         if let Some(win) = evaluate_candidate(cand, false) {
             return Some(win);
         }
@@ -1994,10 +2029,7 @@ fn collect_enrichment_candidates(
     candidates
 }
 
-pub fn count_entries_needing_enrichment(
-    entries: &[Value],
-    endpoints: &EnricherEndpoints,
-) -> usize {
+pub fn count_entries_needing_enrichment(entries: &[Value], endpoints: &EnricherEndpoints) -> usize {
     collect_enrichment_candidates(entries, endpoints).len()
 }
 
@@ -2040,20 +2072,22 @@ where
     .iter()
     .any(|u| is_loopback_url(u));
 
-    let mut builder = reqwest::Client::builder()
-        .user_agent(POLITE_USER_AGENT)
-        .connect_timeout(Duration::from_secs(3))
-        .timeout(Duration::from_secs(5))
-        .redirect(reqwest::redirect::Policy::limited(5));
-    let mut html_builder = reqwest::Client::builder()
-        .user_agent(BROWSER_USER_AGENT)
-        .connect_timeout(Duration::from_secs(4))
-        .timeout(Duration::from_secs(8))
-        .redirect(reqwest::redirect::Policy::limited(8));
-    if uses_loopback {
-        builder = builder.no_proxy();
-        html_builder = html_builder.no_proxy();
-    }
+    let builder = crate::http_client::configure_http_client_builder(
+        reqwest::Client::builder()
+            .user_agent(POLITE_USER_AGENT)
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(5))
+            .redirect(reqwest::redirect::Policy::limited(5)),
+        uses_loopback,
+    );
+    let html_builder = crate::http_client::configure_http_client_builder(
+        reqwest::Client::builder()
+            .user_agent(BROWSER_USER_AGENT)
+            .connect_timeout(Duration::from_secs(4))
+            .timeout(Duration::from_secs(8))
+            .redirect(reqwest::redirect::Policy::limited(8)),
+        uses_loopback,
+    );
     let Ok(client) = builder.build() else {
         return 0;
     };
@@ -2066,7 +2100,10 @@ where
     let mut join_set = JoinSet::new();
 
     for (idx, title, summary, link, feed_url, doi, arxiv_id) in candidates {
-        if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        if cancel_flag
+            .map(|f| f.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
             break;
         }
         let sem = Arc::clone(&semaphore);
@@ -2098,7 +2135,10 @@ where
     let mut completed_count = 0usize;
     let mut enriched_count = 0usize;
     while let Some(res) = join_set.join_next().await {
-        if cancel_flag.map(|f| f.load(Ordering::Relaxed)).unwrap_or(false) {
+        if cancel_flag
+            .map(|f| f.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
             join_set.abort_all();
             break;
         }
@@ -2195,8 +2235,7 @@ mod tests {
         assert_eq!(doi2.as_deref(), Some("10.1126/science.adq9876"));
 
         // Elsevier SII DOI containing balanced parentheses
-        let (doi3, _) =
-            extract_identifiers_from_parts(&["doi:10.1016/S0896-6273(26)00812-3."]);
+        let (doi3, _) = extract_identifiers_from_parts(&["doi:10.1016/S0896-6273(26)00812-3."]);
         assert_eq!(doi3.as_deref(), Some("10.1016/S0896-6273(26)00812-3"));
 
         // Versioned bioRxiv URL strips v1 suffix
@@ -2206,8 +2245,7 @@ mod tests {
         assert_eq!(doi4.as_deref(), Some("10.1101/2026.11.18.624123"));
 
         // arXiv link extracts both arxiv_id and canonical arXiv DOI
-        let (doi5, arx5) =
-            extract_identifiers_from_parts(&["https://arxiv.org/abs/2611.12345v1"]);
+        let (doi5, arx5) = extract_identifiers_from_parts(&["https://arxiv.org/abs/2611.12345v1"]);
         assert_eq!(arx5.as_deref(), Some("2611.12345"));
         assert_eq!(doi5.as_deref(), Some("10.48550/arXiv.2611.12345"));
     }
@@ -2445,7 +2483,10 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
                 "/crossref/works/{*doi}",
                 get(|| async {
                     // Publisher deposited bibliographic metadata WITHOUT an abstract
-                    (StatusCode::OK, Json(json!({ "message": { "title": ["Mock"] } })))
+                    (
+                        StatusCode::OK,
+                        Json(json!({ "message": { "title": ["Mock"] } })),
+                    )
                 }),
             )
             .route(
@@ -2541,7 +2582,9 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
 
         // Entry 0: full Marr's levels abstract without RSS header or standfirst
         let abs0 = batch[0]["summary"].as_str().unwrap();
-        assert!(abs0.starts_with("The ability to learn environmental regularities — statistical learning — is crucial"));
+        assert!(abs0.starts_with(
+            "The ability to learn environmental regularities — statistical learning — is crucial"
+        ));
         assert!(abs0.contains("Marr’s levels of analysis"));
         assert!(!abs0.contains("Doe et al. consider"));
         assert!(!abs0.contains("Published online:"));
@@ -2561,12 +2604,7 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
 
     #[tokio::test]
     async fn test_ncbi_pubmed_eutils_resolves_closed_access_publisher_abstracts() {
-        use axum::{
-            extract::Query as AxumQuery,
-            http::StatusCode,
-            routing::get,
-            Json, Router,
-        };
+        use axum::{extract::Query as AxumQuery, http::StatusCode, routing::get, Json, Router};
         use std::collections::HashMap;
 
         // Exact PubMed efetch XML structure for closed-access Nature Reviews Neuroscience (PMID 43086462)
@@ -2603,29 +2641,33 @@ We validate zero-shot transferability on unseen membrane receptors and intrinsic
             )
             .route(
                 "/pubmed/esearch.fcgi",
-                get(|AxumQuery(q): AxumQuery<HashMap<String, String>>| async move {
-                    let term = q.get("term").cloned().unwrap_or_default();
-                    if term.contains("10.1038/s41583-026-01100-x") {
-                        Json(json!({
-                            "esearchresult": {
-                                "count": "1",
-                                "idlist": ["43086462"]
-                            }
-                        }))
-                    } else {
-                        Json(json!({ "esearchresult": { "count": "0", "idlist": [] } }))
-                    }
-                }),
+                get(
+                    |AxumQuery(q): AxumQuery<HashMap<String, String>>| async move {
+                        let term = q.get("term").cloned().unwrap_or_default();
+                        if term.contains("10.1038/s41583-026-01100-x") {
+                            Json(json!({
+                                "esearchresult": {
+                                    "count": "1",
+                                    "idlist": ["43086462"]
+                                }
+                            }))
+                        } else {
+                            Json(json!({ "esearchresult": { "count": "0", "idlist": [] } }))
+                        }
+                    },
+                ),
             )
             .route(
                 "/pubmed/efetch.fcgi",
-                get(move |AxumQuery(q): AxumQuery<HashMap<String, String>>| async move {
-                    if q.get("id").map(|s| s.as_str()) == Some("43086462") {
-                        (StatusCode::OK, pubmed_xml)
-                    } else {
-                        (StatusCode::NOT_FOUND, "")
-                    }
-                }),
+                get(
+                    move |AxumQuery(q): AxumQuery<HashMap<String, String>>| async move {
+                        if q.get("id").map(|s| s.as_str()) == Some("43086462") {
+                            (StatusCode::OK, pubmed_xml)
+                        } else {
+                            (StatusCode::NOT_FOUND, "")
+                        }
+                    },
+                ),
             );
 
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

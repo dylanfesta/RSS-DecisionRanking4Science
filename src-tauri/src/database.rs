@@ -58,10 +58,26 @@ fn round1(v: f64) -> f64 {
     (v * 10.0).round() / 10.0
 }
 
+#[derive(Debug, Clone)]
+pub struct ResolvedRankingSpec {
+    pub ranking_id: Option<i64>,
+    pub force_all: bool,
+    pub meta: Value,
+    pub available_rankings: Vec<Value>,
+}
+
+#[derive(Debug, Clone)]
+pub struct ResolvedEntrySelection {
+    pub matched_ids: Vec<i64>,
+    pub matched_entries: Vec<Value>,
+    pub not_found: Vec<String>,
+}
+
 #[derive(Clone)]
 pub struct Database {
     db_path: Arc<RwLock<PathBuf>>,
     last_upgrade: Arc<RwLock<UpgradeReport>>,
+    readonly: bool,
 }
 
 impl Database {
@@ -81,12 +97,46 @@ impl Database {
         let db = Self {
             db_path: Arc::new(RwLock::new(path_buf)),
             last_upgrade: Arc::new(RwLock::new(UpgradeReport::fresh(app_version))),
+            readonly: false,
         };
         db.open_and_upgrade_or_recover(app_version, seed_defaults)?;
         Ok(db)
     }
 
-    pub fn set_db_path(&self, new_path: impl AsRef<Path>, seed_defaults: bool) -> Result<(), String> {
+    /// Opens an existing SQLite database strictly in read-only mode without creating directories,
+    /// running `PRAGMA journal_mode=WAL`, mutating schema, or writing rolling TOML snapshots.
+    pub fn open_readonly(db_path: impl AsRef<Path>) -> Result<Self, String> {
+        let path_buf = db_path.as_ref().to_path_buf();
+        let conn = SqliteConn::open_readonly(&path_buf)?;
+        // Verify core tables exist so empty/uninitialized files report a clear diagnostic
+        let master = conn.query_rows("SELECT name FROM sqlite_master WHERE type = 'table'", &[])?;
+        let names: HashSet<String> = master.iter().map(|r| val_str(r, "name")).collect();
+        for req_tbl in ["settings", "feeds", "queries", "entries", "entry_scores"] {
+            if !names.contains(req_tbl) {
+                return Err(format!(
+                    "SQLite database at '{}' is missing required table '{}'. Run a write-capable command or open the desktop app once outside any read-only sandbox to initialize the database.",
+                    path_buf.display(),
+                    req_tbl
+                ));
+            }
+        }
+        drop(conn);
+        Ok(Self {
+            db_path: Arc::new(RwLock::new(path_buf)),
+            last_upgrade: Arc::new(RwLock::new(UpgradeReport::fresh(APP_VERSION))),
+            readonly: true,
+        })
+    }
+
+    pub fn is_readonly(&self) -> bool {
+        self.readonly
+    }
+
+    pub fn set_db_path(
+        &self,
+        new_path: impl AsRef<Path>,
+        seed_defaults: bool,
+    ) -> Result<(), String> {
         self.set_db_path_with_version(new_path, APP_VERSION, seed_defaults)
     }
 
@@ -163,8 +213,7 @@ impl Database {
                         report.upgraded = true;
                         report.previous_version = Some(detected_version.clone());
                         report.backup_dir = Some(bdir.to_string_lossy().to_string());
-                        report.toml_backup_path =
-                            toml_p.map(|p| p.to_string_lossy().to_string());
+                        report.toml_backup_path = toml_p.map(|p| p.to_string_lossy().to_string());
                         report.feeds_preserved = feeds_count;
                         report.rules_preserved = rules_count;
                         report.message = Some(format!(
@@ -204,7 +253,48 @@ impl Database {
                     self.seed_if_empty()?;
                 }
             }
-            Err(_schema_err) => {
+            Err(schema_err) => {
+                // Before attempting file removal + TOML recovery, verify that `data_dir` and `path_buf`
+                // are actually writable at the OS level (i.e. NOT a read-only sandbox mount, missing/inaccessible
+                // path, or active file lock). Corrupt SQLite files ARE writable at the OS level (`file is not a database`),
+                // whereas read-only mounts / permission errors fail OS write probes!
+                let dir_writable = std::fs::metadata(&data_dir)
+                    .map(|m| m.is_dir() && !m.permissions().readonly())
+                    .unwrap_or(false)
+                    && {
+                        let probe = data_dir
+                            .join(format!(".rss_dr4s_recovery_probe_{}", std::process::id()));
+                        match std::fs::OpenOptions::new()
+                            .write(true)
+                            .create_new(true)
+                            .open(&probe)
+                        {
+                            Ok(_) => {
+                                let _ = std::fs::remove_file(&probe);
+                                true
+                            }
+                            Err(_) => false,
+                        }
+                    };
+                let db_file_writable = if path_buf.exists() {
+                    std::fs::OpenOptions::new()
+                        .read(true)
+                        .write(true)
+                        .open(&path_buf)
+                        .is_ok()
+                } else {
+                    dir_writable
+                };
+                let is_busy_lock = {
+                    let lower = schema_err.to_lowercase();
+                    lower.contains("database is locked")
+                        || lower.contains("database table is locked")
+                };
+
+                if !dir_writable || !db_file_writable || is_busy_lock {
+                    return Err(schema_err);
+                }
+
                 // Automatic non-destructive TOML fallback recovery!
                 if !backup_created_already && path_buf.exists() {
                     let prev_lbl = report
@@ -223,8 +313,7 @@ impl Database {
                         "schema_incompatible_recovery",
                     ) {
                         report.backup_dir = Some(bdir.to_string_lossy().to_string());
-                        report.toml_backup_path =
-                            toml_p.map(|p| p.to_string_lossy().to_string());
+                        report.toml_backup_path = toml_p.map(|p| p.to_string_lossy().to_string());
                     }
                 }
 
@@ -256,10 +345,7 @@ impl Database {
 
                 report.upgraded = true;
                 report.recovered_from_toml = true;
-                let bdir_disp = report
-                    .backup_dir
-                    .as_deref()
-                    .unwrap_or("backups/");
+                let bdir_disp = report.backup_dir.as_deref().unwrap_or("backups/");
                 report.message = Some(format!(
                     "Database schema changed or needed recovery — automatically restored {} feed(s) and {} filter rule(s) from TOML backup (previous DB preserved in {}).",
                     report.feeds_preserved, report.rules_preserved, bdir_disp
@@ -338,7 +424,21 @@ impl Database {
     }
 
     pub fn connect(&self) -> Result<SqliteConn, String> {
-        SqliteConn::open(&self.get_db_path())
+        let path = self.get_db_path();
+        if self.readonly {
+            SqliteConn::open_readonly(&path)
+        } else {
+            SqliteConn::open(&path)
+        }
+    }
+
+    pub fn connect_read(&self) -> Result<SqliteConn, String> {
+        let path = self.get_db_path();
+        if self.readonly {
+            SqliteConn::open_readonly(&path)
+        } else {
+            SqliteConn::open(&path).or_else(|_| SqliteConn::open_readonly(&path))
+        }
     }
 
     fn init_schema(&self) -> Result<(), String> {
@@ -582,13 +682,19 @@ impl Database {
         // Migrate legacy chat base URLs (e.g. .../api/v1) to the provider's native Decisions/SystemOne URL
         let is_legacy_chat_url = matches!(
             current_api_url.trim_end_matches('/'),
-            "" | "https://openrouter.ai/api/v1" | "https://nano-gpt.com/api/v1" | "https://api.openai.com/v1" | "https://api.perplexity.ai"
+            "" | "https://openrouter.ai/api/v1"
+                | "https://nano-gpt.com/api/v1"
+                | "https://api.openai.com/v1"
+                | "https://api.perplexity.ai"
         );
         if is_legacy_chat_url {
             let next_url = if !custom_base.is_empty()
                 && !matches!(
                     custom_base.trim_end_matches('/'),
-                    "https://openrouter.ai/api/v1" | "https://nano-gpt.com/api/v1" | "https://api.openai.com/v1" | "https://api.perplexity.ai"
+                    "https://openrouter.ai/api/v1"
+                        | "https://nano-gpt.com/api/v1"
+                        | "https://api.openai.com/v1"
+                        | "https://api.perplexity.ai"
                 ) {
                 custom_base.as_str()
             } else {
@@ -942,7 +1048,12 @@ impl Database {
                     t.to_string()
                 }
             })
-            .unwrap_or_else(|| existing["category"].as_str().unwrap_or("General").to_string());
+            .unwrap_or_else(|| {
+                existing["category"]
+                    .as_str()
+                    .unwrap_or("General")
+                    .to_string()
+            });
         let new_tags: Vec<String> = match tags {
             Some(t) => Self::normalize_tags(t),
             None => existing["tags"]
@@ -1141,9 +1252,9 @@ impl Database {
             return Ok((norm_type.to_string(), json!({})));
         }
         if norm_type == "score" {
-            let arr = criteria
-                .as_array()
-                .ok_or_else(|| "A 'score' query requires at least 2 ordered criteria levels.".to_string())?;
+            let arr = criteria.as_array().ok_or_else(|| {
+                "A 'score' query requires at least 2 ordered criteria levels.".to_string()
+            })?;
             let clean: Vec<Value> = arr
                 .iter()
                 .filter_map(|v| {
@@ -1472,16 +1583,25 @@ impl Database {
         if new_name.is_empty() {
             return Err("Query name cannot be empty.".to_string());
         }
-        let raw_type = query_type
-            .map(|s| s.to_string())
-            .unwrap_or_else(|| existing["query_type"].as_str().unwrap_or("noul").to_string());
+        let raw_type = query_type.map(|s| s.to_string()).unwrap_or_else(|| {
+            existing["query_type"]
+                .as_str()
+                .unwrap_or("noul")
+                .to_string()
+        });
         let new_instr = instructions
             .map(|s| s.trim().to_string())
             .unwrap_or_else(|| existing["instructions"].as_str().unwrap_or("").to_string());
         let new_weight = weight.unwrap_or_else(|| existing["weight"].as_f64().unwrap_or(1.0));
         let new_enabled = enabled
             .map(|b| if b { 1i64 } else { 0i64 })
-            .unwrap_or_else(|| if existing["enabled"].as_bool().unwrap_or(true) { 1 } else { 0 });
+            .unwrap_or_else(|| {
+                if existing["enabled"].as_bool().unwrap_or(true) {
+                    1
+                } else {
+                    0
+                }
+            });
 
         let raw_criteria = criteria.unwrap_or(&existing["criteria"]);
         let (clean_type, clean_criteria) =
@@ -1659,7 +1779,9 @@ impl Database {
         out
     }
 
-    pub(crate) fn read_default_ranking_raw_on_conn(conn: &SqliteConn) -> Result<(String, bool, Vec<i64>), String> {
+    pub(crate) fn read_default_ranking_raw_on_conn(
+        conn: &SqliteConn,
+    ) -> Result<(String, bool, Vec<i64>), String> {
         let rows = conn.query_rows(
             "SELECT key, value FROM settings WHERE key IN ('default_ranking_name', 'default_ranking_mode', 'default_ranking_query_ids')",
             &[],
@@ -1697,12 +1819,19 @@ impl Database {
     fn get_default_ranking_on_conn(conn: &SqliteConn) -> Result<Value, String> {
         let (name, use_all_queries, subset_ids) = Self::read_default_ranking_raw_on_conn(conn)?;
         let q_rows = conn.query_rows("SELECT id FROM queries ORDER BY id ASC", &[])?;
-        let all_qids: Vec<i64> = q_rows.iter().map(|r| val_i64(r, "id")).filter(|&id| id > 0).collect();
+        let all_qids: Vec<i64> = q_rows
+            .iter()
+            .map(|r| val_i64(r, "id"))
+            .filter(|&id| id > 0)
+            .collect();
         let valid_set: HashSet<i64> = all_qids.iter().copied().collect();
         let effective_qids: Vec<i64> = if use_all_queries {
             all_qids
         } else {
-            subset_ids.into_iter().filter(|id| valid_set.contains(id)).collect()
+            subset_ids
+                .into_iter()
+                .filter(|id| valid_set.contains(id))
+                .collect()
         };
         Ok(json!({
             "id": "default",
@@ -1757,7 +1886,8 @@ impl Database {
                 (Some(false), Some(ids)) => (false, Self::normalize_query_ids(ids)),
                 (Some(false), None) => {
                     if cur_all {
-                        let q_rows = conn.query_rows("SELECT id FROM queries ORDER BY id ASC", &[])?;
+                        let q_rows =
+                            conn.query_rows("SELECT id FROM queries ORDER BY id ASC", &[])?;
                         let all_qids: Vec<i64> = q_rows
                             .iter()
                             .map(|r| val_i64(r, "id"))
@@ -1773,7 +1903,8 @@ impl Database {
             };
 
             let next_mode = if next_all { "all" } else { "subset" };
-            let next_ids_json = serde_json::to_string(&next_ids).unwrap_or_else(|_| "[]".to_string());
+            let next_ids_json =
+                serde_json::to_string(&next_ids).unwrap_or_else(|_| "[]".to_string());
 
             for (k, v) in [
                 ("default_ranking_name", next_name.as_str()),
@@ -1898,31 +2029,218 @@ impl Database {
         })
     }
 
+    fn has_table_on_conn(conn: &SqliteConn, table_name: &str) -> bool {
+        conn.query_rows(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ? LIMIT 1",
+            &[table_name.into()],
+        )
+        .map(|r| !r.is_empty())
+        .unwrap_or(false)
+    }
+
     pub fn list_rankings(&self) -> Result<Vec<Value>, String> {
         let conn = self.connect()?;
-        let rows = conn.query_rows(
-            "SELECT * FROM rankings ORDER BY position ASC, id ASC",
-            &[],
-        )?;
+        if !Self::has_table_on_conn(&conn, "rankings") {
+            return Ok(Vec::new());
+        }
+        let rows = conn.query_rows("SELECT * FROM rankings ORDER BY position ASC, id ASC", &[])?;
         Ok(rows.iter().map(Self::deserialize_ranking).collect())
     }
 
     pub fn get_ranking(&self, ranking_id: i64) -> Result<Option<Value>, String> {
         let conn = self.connect()?;
-        let rows = conn.query_rows(
-            "SELECT * FROM rankings WHERE id = ?",
-            &[ranking_id.into()],
-        )?;
+        if !Self::has_table_on_conn(&conn, "rankings") {
+            return Ok(None);
+        }
+        let rows = conn.query_rows("SELECT * FROM rankings WHERE id = ?", &[ranking_id.into()])?;
         Ok(rows.first().map(Self::deserialize_ranking))
     }
 
     pub fn get_ranking_by_name(&self, name: &str) -> Result<Option<Value>, String> {
         let conn = self.connect()?;
+        if !Self::has_table_on_conn(&conn, "rankings") {
+            return Ok(None);
+        }
         let rows = conn.query_rows(
             "SELECT * FROM rankings WHERE LOWER(name) = LOWER(?)",
             &[name.trim().into()],
         )?;
         Ok(rows.first().map(Self::deserialize_ranking))
+    }
+
+    pub fn resolve_ranking_spec(
+        &self,
+        ranking_ref: Option<&str>,
+    ) -> Result<ResolvedRankingSpec, String> {
+        let conn = self.connect()?;
+        let def_rk = Self::get_default_ranking_on_conn(&conn)?;
+        let def_name = def_rk["name"]
+            .as_str()
+            .unwrap_or("Default Ranking")
+            .to_string();
+        let rk_rows = if Self::has_table_on_conn(&conn, "rankings") {
+            conn.query_rows("SELECT * FROM rankings ORDER BY position ASC, id ASC", &[])?
+        } else {
+            Vec::new()
+        };
+        let custom_rankings: Vec<Value> = rk_rows.iter().map(Self::deserialize_ranking).collect();
+        let q_rows = conn.query_rows("SELECT * FROM queries ORDER BY id ASC", &[])?;
+        let all_queries: Vec<Value> = q_rows.iter().map(Self::deserialize_query).collect();
+        let queries_by_id: HashMap<i64, &Value> = all_queries
+            .iter()
+            .filter_map(|q| q["id"].as_i64().map(|id| (id, q)))
+            .collect();
+
+        let compact_query = |q: &Value| -> Value {
+            json!({
+                "id": q["id"],
+                "name": q["name"],
+                "query_type": q["query_type"],
+                "weight": q["weight"],
+                "enabled": q["enabled"],
+            })
+        };
+
+        let mut available_rankings: Vec<Value> = Vec::with_capacity(custom_rankings.len() + 1);
+        available_rankings.push(json!({
+            "id": "default",
+            "name": def_name,
+            "is_default": true,
+            "use_all_queries": def_rk["use_all_queries"],
+            "query_ids": def_rk["query_ids"],
+        }));
+        for cr in &custom_rankings {
+            available_rankings.push(json!({
+                "id": cr["id"],
+                "name": cr["name"],
+                "is_default": false,
+                "use_all_queries": false,
+                "query_ids": cr["query_ids"],
+            }));
+        }
+
+        let trimmed = ranking_ref.map(|s| s.trim()).filter(|s| !s.is_empty());
+        match trimmed {
+            None => {
+                let qids: Vec<i64> = def_rk["query_ids"]
+                    .as_array()
+                    .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+                    .unwrap_or_default();
+                let qs: Vec<Value> = qids
+                    .iter()
+                    .filter_map(|id| queries_by_id.get(id).map(|q| compact_query(q)))
+                    .collect();
+                Ok(ResolvedRankingSpec {
+                    ranking_id: None,
+                    force_all: false,
+                    meta: json!({
+                        "id": "default",
+                        "name": def_name,
+                        "is_default": true,
+                        "use_all_queries": def_rk["use_all_queries"],
+                        "query_ids": qids,
+                        "queries": qs,
+                    }),
+                    available_rankings,
+                })
+            }
+            Some(r_str) if r_str.eq_ignore_ascii_case("default") => self.resolve_ranking_spec(None),
+            Some(r_str) if r_str.eq_ignore_ascii_case("all") => {
+                let qids: Vec<i64> = all_queries
+                    .iter()
+                    .filter_map(|q| q["id"].as_i64())
+                    .collect();
+                let qs: Vec<Value> = all_queries.iter().map(compact_query).collect();
+                Ok(ResolvedRankingSpec {
+                    ranking_id: None,
+                    force_all: true,
+                    meta: json!({
+                        "id": "all",
+                        "name": "All Queries",
+                        "is_default": false,
+                        "use_all_queries": true,
+                        "query_ids": qids,
+                        "queries": qs,
+                    }),
+                    available_rankings,
+                })
+            }
+            Some(r_str) => {
+                if let Ok(rid) = r_str.parse::<i64>() {
+                    if let Some(found) = custom_rankings
+                        .iter()
+                        .find(|r| r["id"].as_i64() == Some(rid))
+                    {
+                        let qids: Vec<i64> = found["query_ids"]
+                            .as_array()
+                            .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+                            .unwrap_or_default();
+                        let qs: Vec<Value> = qids
+                            .iter()
+                            .filter_map(|id| queries_by_id.get(id).map(|q| compact_query(q)))
+                            .collect();
+                        return Ok(ResolvedRankingSpec {
+                            ranking_id: Some(rid),
+                            force_all: false,
+                            meta: json!({
+                                "id": rid,
+                                "name": found["name"],
+                                "is_default": false,
+                                "use_all_queries": false,
+                                "query_ids": qids,
+                                "queries": qs,
+                            }),
+                            available_rankings,
+                        });
+                    }
+                }
+                if r_str.eq_ignore_ascii_case(&def_name) {
+                    return self.resolve_ranking_spec(None);
+                }
+                if let Some(found) = custom_rankings.iter().find(|r| {
+                    r["name"]
+                        .as_str()
+                        .map(|n| n.eq_ignore_ascii_case(r_str))
+                        .unwrap_or(false)
+                }) {
+                    let rid = found["id"].as_i64().unwrap_or(0);
+                    let qids: Vec<i64> = found["query_ids"]
+                        .as_array()
+                        .map(|arr| arr.iter().filter_map(|v| v.as_i64()).collect())
+                        .unwrap_or_default();
+                    let qs: Vec<Value> = qids
+                        .iter()
+                        .filter_map(|id| queries_by_id.get(id).map(|q| compact_query(q)))
+                        .collect();
+                    return Ok(ResolvedRankingSpec {
+                        ranking_id: Some(rid),
+                        force_all: false,
+                        meta: json!({
+                            "id": rid,
+                            "name": found["name"],
+                            "is_default": false,
+                            "use_all_queries": false,
+                            "query_ids": qids,
+                            "queries": qs,
+                        }),
+                        available_rankings,
+                    });
+                }
+
+                let mut names = vec![format!("'{}' (default)", def_name)];
+                for cr in &custom_rankings {
+                    if let (Some(n), Some(id)) = (cr["name"].as_str(), cr["id"].as_i64()) {
+                        names.push(format!("'{}' (id={})", n, id));
+                    }
+                }
+                names.push("'all'".to_string());
+                Err(format!(
+                    "Ranking '{}' not found. Available rankings: {}.",
+                    r_str,
+                    names.join(", ")
+                ))
+            }
+        }
     }
 
     pub fn create_ranking(&self, name: &str, query_ids: &[i64]) -> Result<Value, String> {
@@ -1932,17 +2250,18 @@ impl Database {
         }
         let conn = self.connect()?;
         let (def_name, _, _) = Self::read_default_ranking_raw_on_conn(&conn)?;
-        if clean_name.eq_ignore_ascii_case(&def_name) || self.get_ranking_by_name(clean_name)?.is_some() {
-            return Err(format!(
-                "A ranking named '{}' already exists.",
-                clean_name
-            ));
+        if clean_name.eq_ignore_ascii_case(&def_name)
+            || self.get_ranking_by_name(clean_name)?.is_some()
+        {
+            return Err(format!("A ranking named '{}' already exists.", clean_name));
         }
         let clean_qids = Self::normalize_query_ids(query_ids);
         let qids_json = serde_json::to_string(&clean_qids).unwrap_or_else(|_| "[]".to_string());
         let now = utc_now_iso();
-        let pos_rows =
-            conn.query_rows("SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM rankings", &[])?;
+        let pos_rows = conn.query_rows(
+            "SELECT COALESCE(MAX(position), -1) + 1 AS next_pos FROM rankings",
+            &[],
+        )?;
         let next_pos = pos_rows
             .first()
             .map(|r| val_i64(r, "next_pos"))
@@ -1974,10 +2293,8 @@ impl Database {
         let conn = self.connect()?;
         conn.execute_batch("BEGIN IMMEDIATE;")?;
         let tx_res = (|| -> Result<Option<Value>, String> {
-            let rows = conn.query_rows(
-                "SELECT * FROM rankings WHERE id = ?",
-                &[ranking_id.into()],
-            )?;
+            let rows =
+                conn.query_rows("SELECT * FROM rankings WHERE id = ?", &[ranking_id.into()])?;
             let Some(first) = rows.first() else {
                 return Ok(None);
             };
@@ -2022,10 +2339,8 @@ impl Database {
                     ranking_id.into(),
                 ],
             )?;
-            let updated_rows = conn.query_rows(
-                "SELECT * FROM rankings WHERE id = ?",
-                &[ranking_id.into()],
-            )?;
+            let updated_rows =
+                conn.query_rows("SELECT * FROM rankings WHERE id = ?", &[ranking_id.into()])?;
             Ok(updated_rows.first().map(Self::deserialize_ranking))
         })();
 
@@ -2171,7 +2486,11 @@ impl Database {
             for (eid, new_summary) in upgraded_summaries {
                 conn.execute(
                     "UPDATE entries SET summary = ?, abstract_enriched_ver = ? WHERE id = ?",
-                    &[new_summary.as_str().into(), target_version.into(), (*eid).into()],
+                    &[
+                        new_summary.as_str().into(),
+                        target_version.into(),
+                        (*eid).into(),
+                    ],
                 )?;
                 if clear_scores_for_upgraded {
                     conn.execute(
@@ -2183,7 +2502,8 @@ impl Database {
                         &[(*eid).into()],
                     )?;
                 }
-                let rows = conn.query_rows("SELECT * FROM entries WHERE id = ?", &[(*eid).into()])?;
+                let rows =
+                    conn.query_rows("SELECT * FROM entries WHERE id = ?", &[(*eid).into()])?;
                 if let Some(r) = rows.first() {
                     updated_entries.push(Self::row_to_entry_basic(r));
                 }
@@ -2238,8 +2558,10 @@ impl Database {
 
         let tx_res = (|| -> Result<Vec<Value>, String> {
             let existing_rows = conn.query_rows("SELECT entry_uid FROM entries", &[])?;
-            let mut existing_uids: HashSet<String> =
-                existing_rows.iter().map(|r| val_str(r, "entry_uid")).collect();
+            let mut existing_uids: HashSet<String> = existing_rows
+                .iter()
+                .map(|r| val_str(r, "entry_uid"))
+                .collect();
 
             let mut newly_inserted = Vec::new();
             for item in parsed_entries {
@@ -2711,29 +3033,57 @@ impl Database {
             return Ok(Vec::new());
         }
 
-        let score_sql = format!(
-            r#"
-            SELECT
-                es.entry_id,
-                es.query_id,
-                es.query_name_snapshot,
-                es.query_type_snapshot,
-                es.weight_snapshot,
-                es.normalized_score,
-                es.weighted_score_snapshot,
-                es.raw_outcome_text,
-                es.confidence,
-                es.query_snapshot_json,
-                CASE
-                    WHEN es.raw_outcome_text = '' OR es.confidence IS NULL THEN es.raw_response_json
-                    ELSE NULL
-                END AS raw_response_json,
-                es.evaluated_at
-            FROM entry_scores es
-            JOIN entries e ON e.id = es.entry_id
-            WHERE {where_clause}
-            "#
-        );
+        let score_cols: HashSet<String> = conn
+            .query_rows("PRAGMA table_info(entry_scores)", &[])
+            .map(|cols| cols.iter().map(|r| val_str(r, "name")).collect())
+            .unwrap_or_default();
+        let has_score_snapshots = score_cols.contains("query_name_snapshot")
+            && score_cols.contains("query_type_snapshot")
+            && score_cols.contains("weight_snapshot")
+            && score_cols.contains("weighted_score_snapshot")
+            && score_cols.contains("raw_outcome_text")
+            && score_cols.contains("confidence")
+            && score_cols.contains("query_snapshot_json");
+
+        let score_sql = if has_score_snapshots {
+            format!(
+                r#"
+                SELECT
+                    es.entry_id,
+                    es.query_id,
+                    es.query_name_snapshot,
+                    es.query_type_snapshot,
+                    es.weight_snapshot,
+                    es.normalized_score,
+                    es.weighted_score_snapshot,
+                    es.raw_outcome_text,
+                    es.confidence,
+                    es.query_snapshot_json,
+                    CASE
+                        WHEN es.raw_outcome_text = '' OR es.confidence IS NULL THEN es.raw_response_json
+                        ELSE NULL
+                    END AS raw_response_json,
+                    es.evaluated_at
+                FROM entry_scores es
+                JOIN entries e ON e.id = es.entry_id
+                WHERE {where_clause}
+                "#
+            )
+        } else {
+            format!(
+                r#"
+                SELECT
+                    es.entry_id,
+                    es.query_id,
+                    es.normalized_score,
+                    es.raw_response_json,
+                    es.evaluated_at
+                FROM entry_scores es
+                JOIN entries e ON e.id = es.entry_id
+                WHERE {where_clause}
+                "#
+            )
+        };
         let score_rows = conn.query_rows(&score_sql, &params)?;
 
         let mut scores_by_entry: HashMap<i64, Vec<Value>> = HashMap::new();
@@ -2807,8 +3157,10 @@ impl Database {
                     let verdict = if norm_score >= 0.5 { "Yes" } else { "No" };
                     let c_pct =
                         conf_val.unwrap_or_else(|| norm_score.max(1.0 - norm_score)) * 100.0;
-                    raw_outcome =
-                        format!("{verdict} ({c_pct:.1}% conf · P(Yes)={:.1}%)", norm_score * 100.0);
+                    raw_outcome = format!(
+                        "{verdict} ({c_pct:.1}% conf · P(Yes)={:.1}%)",
+                        norm_score * 100.0
+                    );
                 } else {
                     let sc = raw_resp_opt
                         .as_ref()
@@ -3033,6 +3385,9 @@ impl Database {
             return Ok(None);
         }
         if let Some(rid) = ranking_id {
+            if !Self::has_table_on_conn(conn, "rankings") {
+                return Err(format!("Ranking id={rid} not found."));
+            }
             let rows = conn.query_rows("SELECT * FROM rankings WHERE id = ?", &[rid.into()])?;
             let Some(first) = rows.first() else {
                 return Err(format!("Ranking id={rid} not found."));
@@ -3044,7 +3399,8 @@ impl Database {
                 .unwrap_or_default();
             return Ok(Some(set));
         }
-        let (_def_name, use_all_queries, subset_ids) = Self::read_default_ranking_raw_on_conn(conn)?;
+        let (_def_name, use_all_queries, subset_ids) =
+            Self::read_default_ranking_raw_on_conn(conn)?;
         if use_all_queries {
             Ok(None)
         } else {
@@ -3062,7 +3418,10 @@ impl Database {
             if let Some(fid) = e.get("feed_id").and_then(|v| v.as_i64()) {
                 let entry_stat = by_feed.entry(fid).or_insert_with(|| (0, Vec::new()));
                 entry_stat.0 += 1;
-                if e.get("is_scored").and_then(|v| v.as_bool()).unwrap_or(false) {
+                if e.get("is_scored")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
                     let pct = e
                         .get("relevance_pct")
                         .and_then(|v| v.as_f64())
@@ -3378,6 +3737,234 @@ impl Database {
         Ok((total_changes, counts))
     }
 
+    pub fn unarchive_entries_bulk_with_counts(
+        &self,
+        entry_ids: &[i64],
+    ) -> Result<(usize, Value), String> {
+        let conn = self.connect()?;
+        if entry_ids.is_empty() {
+            let counts = Self::query_counts_on_conn(&conn)?;
+            return Ok((0, counts));
+        }
+        conn.execute_batch("BEGIN IMMEDIATE;")?;
+        let mut total_changes = 0usize;
+        for chunk in entry_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "UPDATE entries SET status = 'active', archived_at = NULL WHERE id IN ({placeholders}) AND status = 'archived'"
+            );
+            let params: Vec<SqlParam> = chunk.iter().map(|&id| id.into()).collect();
+            match conn.execute(&sql, &params) {
+                Ok(c) => total_changes += c,
+                Err(e) => {
+                    let _ = conn.execute_batch("ROLLBACK;");
+                    return Err(e);
+                }
+            }
+        }
+        conn.execute_batch("COMMIT;")?;
+        let counts = Self::query_counts_on_conn(&conn)?;
+        Ok((total_changes, counts))
+    }
+
+    /// Resolves flexible entry identifiers (numeric `id`, `#id`, `id:123`, full `entry_uid`,
+    /// or unambiguous >=6-char hex `entry_uid` prefix) against `entries`.
+    pub fn resolve_entry_identifiers(
+        &self,
+        raw_refs: &[String],
+        status_filter: Option<&str>,
+    ) -> Result<ResolvedEntrySelection, String> {
+        let tokens: Vec<String> = raw_refs
+            .iter()
+            .flat_map(|s| s.split(','))
+            .map(|part| part.trim().to_string())
+            .filter(|part| !part.is_empty())
+            .collect();
+
+        if tokens.is_empty() {
+            return Ok(ResolvedEntrySelection {
+                matched_ids: Vec::new(),
+                matched_entries: Vec::new(),
+                not_found: Vec::new(),
+            });
+        }
+
+        let conn = self.connect()?;
+        let rows = match status_filter {
+            Some(st) => conn.query_rows(
+                "SELECT * FROM entries WHERE status = ? ORDER BY id ASC",
+                &[st.into()],
+            )?,
+            None => conn.query_rows("SELECT * FROM entries ORDER BY id ASC", &[])?,
+        };
+
+        let all_entries: Vec<Value> = rows.iter().map(Self::row_to_entry_basic).collect();
+        let by_id: HashMap<i64, usize> = all_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| e["id"].as_i64().map(|id| (id, idx)))
+            .collect();
+        let by_uid: HashMap<String, usize> = all_entries
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, e)| {
+                e["entry_uid"]
+                    .as_str()
+                    .filter(|s| !s.is_empty())
+                    .map(|s| (s.to_ascii_lowercase(), idx))
+            })
+            .collect();
+
+        let mut seen_ids = HashSet::new();
+        let mut matched_ids = Vec::new();
+        let mut matched_entries = Vec::new();
+        let mut not_found = Vec::new();
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum RefKind {
+            Auto,
+            ExplicitId,
+            ExplicitUid,
+        }
+
+        let match_uid_or_prefix = |lower: &str, raw_tok: &str| -> Result<Option<usize>, String> {
+            if let Some(&idx) = by_uid.get(lower) {
+                return Ok(Some(idx));
+            }
+            if lower.len() >= 6 && lower.chars().all(|c| c.is_ascii_hexdigit()) {
+                let prefix_matches: Vec<usize> = all_entries
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(idx, e)| {
+                        let uid = e["entry_uid"].as_str().unwrap_or("").to_ascii_lowercase();
+                        if uid.starts_with(lower) {
+                            Some(idx)
+                        } else {
+                            None
+                        }
+                    })
+                    .collect();
+                if prefix_matches.len() == 1 {
+                    return Ok(Some(prefix_matches[0]));
+                } else if prefix_matches.len() > 1 {
+                    let sample: Vec<String> = prefix_matches
+                        .iter()
+                        .take(4)
+                        .map(|&i| {
+                            format!(
+                                "id={} ({})",
+                                all_entries[i]["id"],
+                                all_entries[i]["entry_uid"].as_str().unwrap_or("")
+                            )
+                        })
+                        .collect();
+                    return Err(format!(
+                        "Ambiguous entry UID prefix '{}': matches {} entries ({}). Pass the numeric id or full entry_uid.",
+                        raw_tok,
+                        prefix_matches.len(),
+                        sample.join(", ")
+                    ));
+                }
+            }
+            Ok(None)
+        };
+
+        for raw_tok in tokens {
+            let (kind, stripped) = if let Some(rest) = raw_tok
+                .strip_prefix("id:")
+                .or_else(|| raw_tok.strip_prefix("ID:"))
+                .or_else(|| raw_tok.strip_prefix('#'))
+            {
+                (RefKind::ExplicitId, rest.trim())
+            } else if let Some(rest) = raw_tok
+                .strip_prefix("uid:")
+                .or_else(|| raw_tok.strip_prefix("UID:"))
+            {
+                (RefKind::ExplicitUid, rest.trim())
+            } else {
+                (RefKind::Auto, raw_tok.as_str())
+            };
+
+            let resolved_idx: Option<usize> = match kind {
+                RefKind::ExplicitId => {
+                    if !stripped.is_empty() && stripped.chars().all(|c| c.is_ascii_digit()) {
+                        stripped
+                            .parse::<i64>()
+                            .ok()
+                            .filter(|&n| n > 0)
+                            .and_then(|num_id| by_id.get(&num_id).copied())
+                    } else {
+                        None
+                    }
+                }
+                RefKind::ExplicitUid => {
+                    let lower = stripped.to_ascii_lowercase();
+                    match_uid_or_prefix(&lower, &raw_tok)?
+                }
+                RefKind::Auto => {
+                    // Canonical SQLite positive primary keys never start with '0'; tokens like "000042"
+                    // are always hex UID prefixes rather than integer ID 42.
+                    let id_match = if !stripped.is_empty()
+                        && !stripped.starts_with('0')
+                        && stripped.chars().all(|c| c.is_ascii_digit())
+                    {
+                        stripped
+                            .parse::<i64>()
+                            .ok()
+                            .and_then(|num_id| by_id.get(&num_id).copied())
+                    } else {
+                        None
+                    };
+
+                    if let Some(id_idx) = id_match {
+                        if stripped.len() >= 6 {
+                            let lower = stripped.to_ascii_lowercase();
+                            if let Some(uid_idx) = match_uid_or_prefix(&lower, &raw_tok)? {
+                                if uid_idx != id_idx {
+                                    return Err(format!(
+                                        "Ambiguous identifier '{}': matches numeric entry id={} AND entry_uid '{}' (id={}). Disambiguate with 'id:{}' or 'uid:{}'.",
+                                        raw_tok,
+                                        all_entries[id_idx]["id"],
+                                        all_entries[uid_idx]["entry_uid"].as_str().unwrap_or(""),
+                                        all_entries[uid_idx]["id"],
+                                        stripped,
+                                        stripped
+                                    ));
+                                }
+                            }
+                        }
+                        Some(id_idx)
+                    } else {
+                        let lower = stripped.to_ascii_lowercase();
+                        match_uid_or_prefix(&lower, &raw_tok)?
+                    }
+                }
+            };
+
+            match resolved_idx {
+                Some(idx) => {
+                    let entry = &all_entries[idx];
+                    let eid = entry["id"].as_i64().unwrap_or(0);
+                    if eid > 0 && seen_ids.insert(eid) {
+                        matched_ids.push(eid);
+                        matched_entries.push(entry.clone());
+                    }
+                }
+                None => {
+                    not_found.push(raw_tok);
+                }
+            }
+        }
+
+        Ok(ResolvedEntrySelection {
+            matched_ids,
+            matched_entries,
+            not_found,
+        })
+    }
+
     pub fn prune_old_archived_entries(
         &self,
         days: i64,
@@ -3420,7 +4007,8 @@ impl Database {
         let placeholders = std::iter::repeat_n("?", deleted_ids.len())
             .collect::<Vec<_>>()
             .join(",");
-        let sql = format!("DELETE FROM entries WHERE status = 'archived' AND id IN ({placeholders})");
+        let sql =
+            format!("DELETE FROM entries WHERE status = 'archived' AND id IN ({placeholders})");
         let params: Vec<SqlParam> = deleted_ids.into_iter().map(|id| id.into()).collect();
         conn.execute(&sql, &params)
     }
@@ -3437,7 +4025,8 @@ impl Database {
     }
 
     fn query_counts_on_conn(conn: &SqliteConn) -> Result<Value, String> {
-        let rows = conn.query_rows(
+        let has_rankings = Self::has_table_on_conn(conn, "rankings");
+        let sql = if has_rankings {
             r#"
             SELECT
                 (SELECT COUNT(*) FROM entries WHERE status = 'active') AS active_c,
@@ -3445,9 +4034,18 @@ impl Database {
                 (SELECT COUNT(*) FROM feeds) AS feeds_c,
                 (SELECT COUNT(*) FROM queries) AS queries_c,
                 (SELECT COUNT(*) FROM rankings) AS rankings_c
-            "#,
-            &[],
-        )?;
+            "#
+        } else {
+            r#"
+            SELECT
+                (SELECT COUNT(*) FROM entries WHERE status = 'active') AS active_c,
+                (SELECT COUNT(*) FROM entries WHERE status = 'archived') AS archived_c,
+                (SELECT COUNT(*) FROM feeds) AS feeds_c,
+                (SELECT COUNT(*) FROM queries) AS queries_c,
+                0 AS rankings_c
+            "#
+        };
+        let rows = conn.query_rows(sql, &[])?;
         let first = rows.first();
         let active_c = first.map(|r| val_i64(r, "active_c")).unwrap_or(0);
         let archived_c = first.map(|r| val_i64(r, "archived_c")).unwrap_or(0);

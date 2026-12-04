@@ -3,7 +3,9 @@ pub mod agent_cli;
 pub mod config_toml;
 pub mod crypto_store;
 pub mod database;
+pub mod http_client;
 pub mod jev_client;
+pub mod password_popup;
 pub mod rss_service;
 pub mod skills_provisioner;
 pub mod sqlite_conn;
@@ -14,10 +16,6 @@ use crate::abstract_enricher::{
     count_entries_needing_enrichment, enrich_entries_missing_abstracts,
     enrich_entries_missing_abstracts_with_progress, EnricherEndpoints,
 };
-use crate::text_query::{
-    is_jev_query_type, is_text_query_type, normalize_query_type_alias, test_single_text_query,
-};
-use crate::version_manager::APP_VERSION;
 use crate::config_toml::{
     apply_toml_import, export_to_toml_with_counts, preview_toml_import, ImportApplyOptions,
 };
@@ -30,6 +28,10 @@ use crate::jev_client::{
 };
 use crate::rss_service::fetch_and_parse_feed;
 use crate::skills_provisioner::{expand_tilde, WorkspaceManager};
+use crate::text_query::{
+    is_jev_query_type, is_text_query_type, normalize_query_type_alias, test_single_text_query,
+};
+use crate::version_manager::APP_VERSION;
 use axum::{
     body::Bytes,
     extract::{Request, State},
@@ -44,9 +46,9 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::SystemTime;
 #[cfg(any(test, all(feature = "desktop", not(test))))]
 use std::time::Duration;
+use std::time::SystemTime;
 #[cfg(all(feature = "desktop", not(test)))]
 use tauri::Emitter;
 use tokio::sync::Semaphore;
@@ -125,13 +127,85 @@ impl Drop for RefreshRunGuard {
 }
 
 impl AppState {
+    pub fn resolve_workspace_inspect_only(cli_data_dir: Option<PathBuf>) -> WorkspaceManager {
+        let clean_cli_dir = cli_data_dir
+            .map(|p| PathBuf::from(p.to_string_lossy().trim()))
+            .filter(|p| !p.as_os_str().is_empty());
+        #[cfg(not(test))]
+        {
+            WorkspaceManager::new_inspect_only(clean_cli_dir)
+        }
+        #[cfg(test)]
+        {
+            match clean_cli_dir {
+                Some(d) => WorkspaceManager::new_for_dir_inspect_only(d),
+                None => WorkspaceManager::new_inspect_only(None),
+            }
+        }
+    }
+
     pub fn new(cli_data_dir: Option<PathBuf>, seed_defaults: bool) -> Result<Self, String> {
-        let workspace = match cli_data_dir {
+        let clean_cli_dir = cli_data_dir
+            .map(|p| PathBuf::from(p.to_string_lossy().trim()))
+            .filter(|p| !p.as_os_str().is_empty());
+        #[cfg(not(test))]
+        let workspace = WorkspaceManager::new(clean_cli_dir);
+        #[cfg(test)]
+        let workspace = match clean_cli_dir {
             Some(d) => WorkspaceManager::new_for_dir(d),
             None => WorkspaceManager::new(None),
         };
         let db_path = workspace.get_db_path();
         let db = Database::new(&db_path, seed_defaults)?;
+        Self::from_components(db, workspace)
+    }
+
+    /// Initializes `AppState` for read-only CLI commands: tries full read-write initialization first
+    /// when the data folder is writable (or does not exist yet on a writable filesystem), and
+    /// falls back to `Database::open_readonly` when the folder or database is mounted read-only.
+    pub fn new_readonly_tolerant(
+        cli_data_dir: Option<PathBuf>,
+        seed_defaults: bool,
+    ) -> Result<Self, String> {
+        let ws_inspect = Self::resolve_workspace_inspect_only(cli_data_dir.clone());
+        let data_dir = ws_inspect.get_data_dir();
+        let db_path = ws_inspect.get_db_path();
+        let status = ws_inspect.get_status();
+        let dir_writable_or_creatable =
+            crate::skills_provisioner::can_create_or_write_directory(&data_dir);
+        let db_exists = status["db_exists"].as_bool().unwrap_or(false);
+        let db_writable = status["db_writable"].as_bool().unwrap_or(false);
+
+        if dir_writable_or_creatable && (!db_exists || db_writable) {
+            match Self::new(cli_data_dir, seed_defaults) {
+                Ok(st) => return Ok(st),
+                Err(rw_err) => {
+                    if db_exists {
+                        if let Ok(ro_db) = Database::open_readonly(&db_path) {
+                            return Self::from_components(ro_db, ws_inspect);
+                        }
+                    }
+                    return Err(rw_err);
+                }
+            }
+        }
+
+        if db_exists {
+            let ro_db = Database::open_readonly(&db_path)?;
+            return Self::from_components(ro_db, ws_inspect);
+        }
+
+        // Neither writable directory nor existing readable DB — return an explicit read-only diagnostic
+        // naming the resolved database path and filesystem/sandbox condition.
+        Err(format!(
+            "Cannot open SQLite database at '{}' for reading [{}].",
+            db_path.display(),
+            crate::sqlite_conn::describe_db_path_condition(&db_path)
+        ))
+    }
+
+    fn from_components(db: Database, workspace: WorkspaceManager) -> Result<Self, String> {
+        let db_path = workspace.get_db_path();
         let crypto = CryptoStore::new(workspace.get_secrets_path());
         let initial_sig = db_files_signature(&db_path);
         Ok(Self {
@@ -233,6 +307,664 @@ impl AppState {
         *last_sig = current_sig;
         let internal_sig = self.last_internal_db_sig.lock().ok().and_then(|g| *g);
         current_sig != internal_sig
+    }
+
+    pub async fn preview_feed(
+        &self,
+        url: &str,
+        feed_id: Option<i64>,
+        feed_title_override: Option<&str>,
+        max_entries: usize,
+        enrich_abstracts: bool,
+    ) -> Result<Value, String> {
+        let mut parsed =
+            fetch_and_parse_feed_with_context(url, feed_id, feed_title_override, max_entries)
+                .await?;
+        let known_summaries = self.db.get_known_entry_summaries().unwrap_or_default();
+        if let Some(entries) = parsed.get_mut("entries").and_then(|v| v.as_array_mut()) {
+            let mut unseen_indices: Vec<usize> = Vec::new();
+            let mut unseen_batch: Vec<Value> = Vec::new();
+            for (idx, entry) in entries.iter_mut().enumerate() {
+                let uid = entry
+                    .get("entry_uid")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let seen = known_summaries.contains_key(&uid);
+                if let Some(obj) = entry.as_object_mut() {
+                    obj.insert("already_seen".to_string(), Value::Bool(seen));
+                    if let Some(stored_sum) = known_summaries.get(&uid) {
+                        let cur_len = obj
+                            .get("summary")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.len())
+                            .unwrap_or(0);
+                        if stored_sum.len() > cur_len {
+                            obj.insert("summary".to_string(), Value::String(stored_sum.clone()));
+                        }
+                    }
+                }
+                if !seen && enrich_abstracts {
+                    unseen_indices.push(idx);
+                    unseen_batch.push(entry.clone());
+                }
+            }
+            if !unseen_batch.is_empty() {
+                enrich_entries_missing_abstracts(&mut unseen_batch, &self.enricher_endpoints).await;
+                for (pos, orig_idx) in unseen_indices.into_iter().enumerate() {
+                    if let Some(new_sum) = unseen_batch[pos].get("summary").and_then(|v| v.as_str())
+                    {
+                        if let Some(obj) = entries[orig_idx].as_object_mut() {
+                            obj.insert("summary".to_string(), Value::String(new_sum.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(parsed)
+    }
+
+    pub async fn enrich_stored_entries(
+        &self,
+        status: &str,
+        feed_id: Option<i64>,
+    ) -> Result<Value, String> {
+        let mut batch = self
+            .db
+            .get_entries_for_abstract_enrichment(status, feed_id, None)?;
+        let orig_map: Vec<(i64, String)> = batch
+            .iter()
+            .map(|e| {
+                (
+                    e.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                    e.get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+        let checked_candidates = count_entries_needing_enrichment(&batch, &self.enricher_endpoints);
+        let enriched_count =
+            enrich_entries_missing_abstracts(&mut batch, &self.enricher_endpoints).await;
+        let mut upgraded_pairs: Vec<(i64, String)> = Vec::new();
+        let mut checked_ids: Vec<i64> = Vec::with_capacity(orig_map.len());
+        for (item, (eid, orig_sum)) in batch.iter().zip(orig_map.iter()) {
+            if *eid > 0 {
+                checked_ids.push(*eid);
+            }
+            let new_sum = item
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if *eid > 0 && !new_sum.is_empty() && new_sum != *orig_sum {
+                upgraded_pairs.push((*eid, new_sum));
+            }
+        }
+        self.db.apply_abstract_enrichment_upgrades(
+            &checked_ids,
+            &upgraded_pairs,
+            false,
+            CURRENT_ENRICHER_VERSION,
+        )?;
+        let updated_ids: Vec<i64> = upgraded_pairs.iter().map(|(id, _)| *id).collect();
+        Ok(json!({
+            "checked_candidates": checked_candidates,
+            "candidates_checked": checked_candidates,
+            "enriched_count": enriched_count,
+            "updated_entry_ids": updated_ids,
+        }))
+    }
+
+    pub async fn refresh_feeds(
+        &self,
+        req_feed_id: Option<i64>,
+        evaluate_unscored_active: bool,
+        skip_fetching: bool,
+        skip_jev_scoring: bool,
+    ) -> Result<Value, (u16, String)> {
+        let _refresh_guard = self
+            .try_begin_refresh()
+            .ok_or_else(|| (409, "A feed update is already in progress.".to_string()))?;
+
+        let target_feeds: Vec<Value> = if skip_fetching {
+            Vec::new()
+        } else {
+            let all_feeds = self.db.list_feeds().map_err(|e| (400, e))?;
+            if let Some(fid) = req_feed_id {
+                all_feeds
+                    .into_iter()
+                    .filter(|f| f.get("id").and_then(|v| v.as_i64()) == Some(fid))
+                    .collect()
+            } else {
+                all_feeds
+                    .into_iter()
+                    .filter(|f| f.get("enabled").and_then(json_as_bool).unwrap_or(false))
+                    .collect()
+            }
+        };
+
+        if target_feeds.is_empty() && !evaluate_unscored_active {
+            return Err((400, "No enabled RSS feeds to update.".to_string()));
+        }
+
+        let settings = self.db.get_settings().map_err(|e| (400, e))?;
+        let max_per_feed = settings
+            .get("max_entries_per_feed")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(25);
+        let provider_cfg = resolve_active_provider_config(&settings);
+
+        let feeds_total = target_feeds.len();
+        let mut prog = FeedRefreshProgress {
+            active: true,
+            cancelled: false,
+            phase: "fetching_feeds".to_string(),
+            feeds_total,
+            feeds_completed: 0,
+            message: if feeds_total > 0 {
+                format!("Checking {} RSS feed(s) for new papers…", feeds_total)
+            } else {
+                "Checking unscored active papers…".to_string()
+            },
+            ..Default::default()
+        };
+        self.emit_refresh_progress(prog.clone());
+
+        // Stage 1: Fetch enabled RSS feeds concurrently
+        let mut feed_errors: Vec<Value> = Vec::new();
+        let mut feed_fetch_outcomes: Vec<(i64, Option<String>)> = Vec::with_capacity(feeds_total);
+        let mut ordered_feed_entries: Vec<(usize, Vec<Value>)> = Vec::with_capacity(feeds_total);
+
+        if feeds_total > 0 {
+            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FEED_FETCHES));
+            let mut join_set = JoinSet::new();
+
+            for (order_idx, f) in target_feeds.iter().enumerate() {
+                let fid = f.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                let furl = f
+                    .get("url")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let ftitle = f
+                    .get("title")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                let sem_cl = Arc::clone(&sem);
+                join_set.spawn(async move {
+                    let _permit = sem_cl.acquire_owned().await.ok();
+                    let res =
+                        fetch_and_parse_feed(&furl, Some(fid), Some(&ftitle), max_per_feed).await;
+                    (order_idx, fid, ftitle, res)
+                });
+            }
+
+            while let Some(joined) = join_set.join_next().await {
+                if self.refresh_cancel.load(Ordering::Relaxed) {
+                    join_set.abort_all();
+                    prog.cancelled = true;
+                    break;
+                }
+                if let Ok((order_idx, fid, ftitle, res)) = joined {
+                    prog.feeds_completed += 1;
+                    prog.current_item_title = ftitle.clone();
+                    prog.message = format!(
+                        "Fetched {} of {} RSS feed(s)…",
+                        prog.feeds_completed, feeds_total
+                    );
+                    self.emit_refresh_progress(prog.clone());
+
+                    match res {
+                        Ok(parsed) => {
+                            feed_fetch_outcomes.push((fid, None));
+                            let entries_vec = parsed
+                                .get("entries")
+                                .and_then(|v| v.as_array())
+                                .cloned()
+                                .unwrap_or_default();
+                            ordered_feed_entries.push((order_idx, entries_vec));
+                        }
+                        Err(err_msg) => {
+                            feed_fetch_outcomes.push((fid, Some(err_msg.clone())));
+                            feed_errors.push(json!({
+                                "feed_id": fid,
+                                "title": ftitle,
+                                "error": err_msg,
+                            }));
+                        }
+                    }
+                }
+            }
+
+            let _ = self.db.mark_feeds_fetched_bulk(&feed_fetch_outcomes);
+            ordered_feed_entries.sort_by_key(|(idx, _)| *idx);
+        }
+
+        let mut all_parsed_entries: Vec<Value> = Vec::new();
+        for (_idx, batch) in ordered_feed_entries {
+            all_parsed_entries.extend(batch);
+        }
+
+        let total_parsed = all_parsed_entries.len();
+        let mut seen_uids = self.db.get_known_entry_uids().map_err(|e| (400, e))?;
+        let mut unseen_entries: Vec<Value> = Vec::new();
+        for item in all_parsed_entries {
+            let uid = item
+                .get("entry_uid")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if uid.is_empty() || seen_uids.contains(&uid) {
+                continue;
+            }
+            seen_uids.insert(uid);
+            unseen_entries.push(item);
+        }
+
+        let enabled_queries = self.db.list_queries(true).map_err(|e| (400, e))?;
+        let enabled_jev_queries: Vec<Value> = if skip_jev_scoring {
+            Vec::new()
+        } else {
+            enabled_queries
+                .iter()
+                .filter(|q| {
+                    q.get("query_type")
+                        .and_then(|v| v.as_str())
+                        .map(is_jev_query_type)
+                        .unwrap_or(false)
+                })
+                .cloned()
+                .collect()
+        };
+        let enabled_text_queries: Vec<Value> = enabled_queries
+            .iter()
+            .filter(|q| {
+                q.get("query_type")
+                    .and_then(|v| v.as_str())
+                    .map(is_text_query_type)
+                    .unwrap_or(false)
+            })
+            .cloned()
+            .collect();
+
+        let api_key = self
+            .crypto
+            .get_api_key_for_provider(&provider_cfg.provider_id);
+        let effective_key = if let Some(ref k) = api_key {
+            Some(k.clone())
+        } else if !provider_cfg.requires_key {
+            Some(String::new())
+        } else {
+            None
+        };
+
+        let mut text_unscored_evaluated = 0usize;
+        if evaluate_unscored_active && !enabled_text_queries.is_empty() {
+            let text_qids: Vec<i64> = enabled_text_queries
+                .iter()
+                .filter_map(|q| q.get("id").and_then(|v| v.as_i64()))
+                .collect();
+            let missing_text_entries = self
+                .db
+                .get_unscored_active_entries(&text_qids)
+                .map_err(|e| (400, e))?;
+            let missing_eids: Vec<i64> = missing_text_entries
+                .iter()
+                .filter_map(|e| e.get("id").and_then(|v| v.as_i64()))
+                .collect();
+            if !missing_eids.is_empty() {
+                text_unscored_evaluated = self
+                    .db
+                    .evaluate_all_text_queries_for_entries(&missing_eids)
+                    .unwrap_or(0);
+            }
+        }
+
+        let mut pre_existing_unscored: Vec<(Value, Vec<Value>)> = Vec::new();
+        if evaluate_unscored_active && !enabled_jev_queries.is_empty() {
+            let q_map: HashMap<i64, Value> = enabled_jev_queries
+                .iter()
+                .filter_map(|q| {
+                    q.get("id")
+                        .and_then(|v| v.as_i64())
+                        .map(|id| (id, q.clone()))
+                })
+                .collect();
+            let q_ids: Vec<i64> = q_map.keys().copied().collect();
+            let unscored_active = self
+                .db
+                .get_unscored_active_entries(&q_ids)
+                .map_err(|e| (400, e))?;
+            for entry in unscored_active {
+                let missing_qs: Vec<Value> = entry
+                    .get("missing_query_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|x| x.as_i64().and_then(|qid| q_map.get(&qid).cloned()))
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if !missing_qs.is_empty() {
+                    pre_existing_unscored.push((entry, missing_qs));
+                }
+            }
+        }
+
+        let discovered_new_count = unseen_entries.len();
+        let skipped_prelim = total_parsed.saturating_sub(discovered_new_count);
+
+        let legacy_active_all = self
+            .db
+            .get_entries_for_abstract_enrichment(
+                "active",
+                req_feed_id,
+                Some(CURRENT_ENRICHER_VERSION),
+            )
+            .map_err(|e| (400, e))?;
+        let all_legacy_checked_ids: Vec<i64> = legacy_active_all
+            .iter()
+            .filter_map(|e| e.get("id").and_then(|v| v.as_i64()))
+            .collect();
+        let legacy_candidates: Vec<Value> = legacy_active_all
+            .into_iter()
+            .filter(|e| {
+                count_entries_needing_enrichment(std::slice::from_ref(e), &self.enricher_endpoints)
+                    > 0
+            })
+            .collect();
+        let legacy_orig_summaries: Vec<(i64, String)> = legacy_candidates
+            .iter()
+            .map(|e| {
+                (
+                    e.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
+                    e.get("summary")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .to_string(),
+                )
+            })
+            .collect();
+
+        let unseen_len = unseen_entries.len();
+        let mut combined_enrichment_batch = unseen_entries;
+        combined_enrichment_batch.extend(legacy_candidates);
+
+        let abstracts_total = if self.refresh_cancel.load(Ordering::Relaxed) {
+            0
+        } else {
+            count_entries_needing_enrichment(&combined_enrichment_batch, &self.enricher_endpoints)
+        };
+        let planned_jev_total = if !enabled_jev_queries.is_empty() && effective_key.is_some() {
+            discovered_new_count + pre_existing_unscored.len()
+        } else {
+            0
+        };
+        let overall_total_units = abstracts_total + planned_jev_total;
+
+        prog.new_entries_found = discovered_new_count;
+        prog.skipped_known = skipped_prelim;
+        prog.abstracts_total = abstracts_total;
+        prog.jev_total = planned_jev_total;
+        prog.overall_total_units = overall_total_units;
+        prog.overall_completed_units = 0;
+
+        // Stage 2: Check & enrich missing/short/standfirst abstracts with live progress
+        let mut abstracts_enriched = 0usize;
+        if abstracts_total > 0 && !self.refresh_cancel.load(Ordering::Relaxed) {
+            prog.phase = "enriching_abstracts".to_string();
+            prog.current_item_title.clear();
+            prog.message = format!("Checking & enriching abstracts (0 / {})…", abstracts_total);
+            self.emit_refresh_progress(prog.clone());
+
+            let state_for_cb = self.clone();
+            let mut cb_prog = prog.clone();
+            abstracts_enriched = enrich_entries_missing_abstracts_with_progress(
+                &mut combined_enrichment_batch,
+                &self.enricher_endpoints,
+                Some(&self.refresh_cancel),
+                move |done, total, enriched, title| {
+                    cb_prog.abstracts_completed = done;
+                    cb_prog.abstracts_enriched = enriched;
+                    cb_prog.overall_completed_units = done;
+                    cb_prog.current_item_title = title.to_string();
+                    cb_prog.message =
+                        format!("Checking & enriching abstracts ({} / {})…", done, total);
+                    state_for_cb.emit_refresh_progress(cb_prog.clone());
+                },
+            )
+            .await;
+
+            prog.abstracts_completed = self.get_refresh_progress().abstracts_completed;
+            prog.abstracts_enriched = abstracts_enriched;
+            prog.overall_completed_units = prog.abstracts_completed;
+        }
+
+        let enriched_legacy_slice = combined_enrichment_batch.split_off(unseen_len);
+        let unseen_entries = combined_enrichment_batch;
+
+        let mut upgraded_legacy_pairs: Vec<(i64, String)> = Vec::new();
+        for (item, (eid, orig_sum)) in enriched_legacy_slice
+            .iter()
+            .zip(legacy_orig_summaries.iter())
+        {
+            let new_sum = item
+                .get("summary")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string();
+            if *eid > 0 && !new_sum.is_empty() && new_sum != *orig_sum {
+                upgraded_legacy_pairs.push((*eid, new_sum));
+            }
+        }
+
+        let repaired_existing_entries = if !self.refresh_cancel.load(Ordering::Relaxed)
+            && (!all_legacy_checked_ids.is_empty() || !upgraded_legacy_pairs.is_empty())
+        {
+            let clear_stale_scores = !enabled_jev_queries.is_empty() && effective_key.is_none();
+            self.db
+                .apply_abstract_enrichment_upgrades(
+                    &all_legacy_checked_ids,
+                    &upgraded_legacy_pairs,
+                    clear_stale_scores,
+                    CURRENT_ENRICHER_VERSION,
+                )
+                .map_err(|e| (400, e))?
+        } else {
+            Vec::new()
+        };
+
+        // Stage 3: Persist new entries in a single SQLite transaction
+        let newly_inserted =
+            if self.refresh_cancel.load(Ordering::Relaxed) && discovered_new_count == 0 {
+                Vec::new()
+            } else {
+                prog.phase = "saving_entries".to_string();
+                self.db
+                    .insert_new_entries(&unseen_entries)
+                    .map_err(|e| (400, e))?
+            };
+        let skipped_known = total_parsed.saturating_sub(newly_inserted.len());
+        prog.new_entries_found = newly_inserted.len();
+        prog.skipped_known = skipped_known;
+
+        let mut entries_to_evaluate: Vec<(Value, Vec<Value>)> = Vec::new();
+        if !enabled_jev_queries.is_empty() {
+            let mut queued_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+            for entry in &newly_inserted {
+                if let Some(eid) = entry.get("id").and_then(|v| v.as_i64()) {
+                    queued_ids.insert(eid);
+                }
+                entries_to_evaluate.push((entry.clone(), enabled_jev_queries.clone()));
+            }
+            for entry in &repaired_existing_entries {
+                let eid = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                if eid > 0 && queued_ids.insert(eid) {
+                    entries_to_evaluate.push((entry.clone(), enabled_jev_queries.clone()));
+                }
+            }
+            for (entry, missing_qs) in pre_existing_unscored {
+                let eid = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                if !queued_ids.contains(&eid) {
+                    entries_to_evaluate.push((entry, missing_qs));
+                }
+            }
+        }
+
+        let mut evaluated_count =
+            if enabled_jev_queries.is_empty() && !enabled_text_queries.is_empty() {
+                newly_inserted.len() + repaired_existing_entries.len() + text_unscored_evaluated
+            } else {
+                0usize
+            };
+        let mut evaluation_errors: Vec<Value> = Vec::new();
+
+        // Stage 4: Concurrent Jev ranking with pooled HTTP client & live progress
+        if !entries_to_evaluate.is_empty()
+            && !enabled_jev_queries.is_empty()
+            && !self.refresh_cancel.load(Ordering::Relaxed)
+        {
+            if let Some(ref key_str) = effective_key {
+                let actual_jev_total = entries_to_evaluate.len();
+                prog.jev_total = actual_jev_total;
+                prog.overall_total_units = prog.abstracts_completed + actual_jev_total;
+                prog.phase = "scoring_jev".to_string();
+                prog.current_item_title.clear();
+                prog.message = format!("Ranking papers with Jev (0 / {})…", actual_jev_total);
+                self.emit_refresh_progress(prog.clone());
+
+                let jev_client = build_jev_http_client(&provider_cfg).map_err(|e| (400, e))?;
+                let jev_concurrency = if provider_cfg.provider_id == "local-decider" {
+                    1usize
+                } else {
+                    MAX_CONCURRENT_CLOUD_JEV_EVALS
+                };
+                let sem = Arc::new(Semaphore::new(jev_concurrency));
+                let shared_cfg = Arc::new(provider_cfg.clone());
+                let shared_key = Arc::new(key_str.clone());
+                let mut join_set = JoinSet::new();
+
+                for (entry_obj, qs) in entries_to_evaluate {
+                    if self.refresh_cancel.load(Ordering::Relaxed) {
+                        prog.cancelled = true;
+                        break;
+                    }
+                    let sem_cl = Arc::clone(&sem);
+                    let cli = jev_client.clone();
+                    let cfg_cl = Arc::clone(&shared_cfg);
+                    let key_cl = Arc::clone(&shared_key);
+                    let cancel_cl = Arc::clone(&self.refresh_cancel);
+                    join_set.spawn(async move {
+                        let Ok(_permit) = sem_cl.acquire_owned().await else {
+                            return None;
+                        };
+                        if cancel_cl.load(Ordering::Relaxed) {
+                            return None;
+                        }
+                        let eid = entry_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
+                        let etitle = entry_obj
+                            .get("title")
+                            .and_then(|v| v.as_str())
+                            .unwrap_or("")
+                            .to_string();
+                        let res = evaluate_entry_queries_with_client(
+                            &cli, &entry_obj, &qs, &key_cl, &cfg_cl,
+                        )
+                        .await;
+                        Some((eid, etitle, res))
+                    });
+                }
+
+                while let Some(joined) = join_set.join_next().await {
+                    if self.refresh_cancel.load(Ordering::Relaxed) {
+                        prog.cancelled = true;
+                        join_set.abort_all();
+                        break;
+                    }
+                    let Ok(Some((eid, etitle, eval_res))) = joined else {
+                        continue;
+                    };
+                    match eval_res {
+                        Ok(scores) => {
+                            if let Err(e) = self.db.save_entry_scores(eid, &scores) {
+                                evaluation_errors.push(json!({
+                                    "entry_id": eid,
+                                    "title": etitle.clone(),
+                                    "error": e,
+                                }));
+                            } else {
+                                evaluated_count += 1;
+                            }
+                        }
+                        Err(e) => {
+                            evaluation_errors.push(json!({
+                                "entry_id": eid,
+                                "title": etitle.clone(),
+                                "error": e,
+                            }));
+                        }
+                    }
+                    prog.jev_completed += 1;
+                    prog.overall_completed_units = prog.abstracts_completed + prog.jev_completed;
+                    prog.current_item_title = etitle;
+                    prog.message = format!(
+                        "Ranking papers with Jev ({} / {})…",
+                        prog.jev_completed, actual_jev_total
+                    );
+                    self.emit_refresh_progress(prog.clone());
+                }
+            } else {
+                evaluation_errors.push(json!({
+                    "entry_id": Value::Null,
+                    "title": "API Key Locked",
+                    "error": format!(
+                        "Fetched {} new entries, but the {} API key is locked. Unlock your API key and click 'Score Unscored Active' to rank them.",
+                        newly_inserted.len(),
+                        provider_cfg.provider_name
+                    ),
+                }));
+            }
+        }
+
+        let was_cancelled = self.refresh_cancel.load(Ordering::Relaxed);
+        prog.cancelled = was_cancelled;
+        prog.active = false;
+        prog.phase = "done".to_string();
+        if !was_cancelled {
+            prog.overall_completed_units = prog.overall_total_units;
+        }
+        prog.current_item_title.clear();
+        prog.message = if was_cancelled {
+            format!(
+                "Update cancelled ({} new saved, {} ranked).",
+                newly_inserted.len(),
+                evaluated_count
+            )
+        } else {
+            format!(
+                "Complete: {} new entries, {} ranked by Jev.",
+                newly_inserted.len(),
+                evaluated_count
+            )
+        };
+        self.emit_refresh_progress(prog);
+
+        let counts = self.db.get_counts().map_err(|e| (400, e))?;
+        Ok(json!({
+            "feeds_fetched": feeds_total,
+            "feed_errors": feed_errors,
+            "total_parsed": total_parsed,
+            "skipped_known": skipped_known,
+            "newly_inserted": newly_inserted.len(),
+            "abstracts_enriched": abstracts_enriched,
+            "entries_evaluated": evaluated_count,
+            "evaluation_errors": evaluation_errors,
+            "cancelled": was_cancelled,
+            "counts": counts,
+        }))
     }
 }
 
@@ -355,7 +1087,9 @@ pub async fn dispatch_api_request(
         if let Some(ref pid) = provider_id {
             let spec = get_provider_spec(pid);
             updates.insert("ai_provider".to_string(), spec.id.to_string());
-            if body_obj.get("provider_api_url").is_none() && body_obj.get("custom_base_url").is_none() {
+            if body_obj.get("provider_api_url").is_none()
+                && body_obj.get("custom_base_url").is_none()
+            {
                 updates.insert("provider_api_url".to_string(), spec.api_url.to_string());
             }
             if body_obj.get("provider_wire_format").is_none() {
@@ -368,7 +1102,10 @@ pub async fn dispatch_api_request(
                 updates.insert("jev_model".to_string(), spec.default_model.to_string());
             }
         }
-        if let Some(wf) = body_obj.get("provider_wire_format").and_then(|v| v.as_str()) {
+        if let Some(wf) = body_obj
+            .get("provider_wire_format")
+            .and_then(|v| v.as_str())
+        {
             if !wf.trim().is_empty() {
                 updates.insert(
                     "provider_wire_format".to_string(),
@@ -401,7 +1138,10 @@ pub async fn dispatch_api_request(
         if let Some(pu) = body_obj.get("custom_portal_url").and_then(|v| v.as_str()) {
             updates.insert("custom_portal_url".to_string(), pu.trim().to_string());
         }
-        if let Some(cn) = body_obj.get("custom_provider_name").and_then(|v| v.as_str()) {
+        if let Some(cn) = body_obj
+            .get("custom_provider_name")
+            .and_then(|v| v.as_str())
+        {
             updates.insert("custom_provider_name".to_string(), cn.trim().to_string());
         }
         if !updates.is_empty() {
@@ -410,9 +1150,7 @@ pub async fn dispatch_api_request(
 
         let settings = state.db.get_settings().unwrap_or_default();
         let active_prov = resolve_active_provider_config(&settings);
-        let eff_pid = provider_id
-            .as_deref()
-            .unwrap_or(&active_prov.provider_id);
+        let eff_pid = provider_id.as_deref().unwrap_or(&active_prov.provider_id);
 
         if !api_key.trim().is_empty() || active_prov.requires_key {
             state
@@ -452,7 +1190,8 @@ pub async fn dispatch_api_request(
         if let Some(obj) = ws.as_object_mut() {
             obj.insert(
                 "upgrade_report".to_string(),
-                serde_json::to_value(state.db.get_last_upgrade_report()).unwrap_or_else(|_| json!({})),
+                serde_json::to_value(state.db.get_last_upgrade_report())
+                    .unwrap_or_else(|_| json!({})),
             );
         }
         return Ok(ws);
@@ -469,24 +1208,22 @@ pub async fn dispatch_api_request(
             .map_err(|e| (400, e))?;
         state
             .db
-            .set_db_path(new_dir.join("smart_rss.db"), true)
+            .set_db_path(state.workspace.get_db_path(), true)
             .map_err(|e| (400, e))?;
         state.crypto.set_secret_path(new_dir.join("secrets.enc"));
         let mut ws = state.workspace.get_status();
         if let Some(obj) = ws.as_object_mut() {
             obj.insert(
                 "upgrade_report".to_string(),
-                serde_json::to_value(state.db.get_last_upgrade_report()).unwrap_or_else(|_| json!({})),
+                serde_json::to_value(state.db.get_last_upgrade_report())
+                    .unwrap_or_else(|_| json!({})),
             );
         }
         return Ok(ws);
     }
 
     if path == "/api/workspace/resync" && method_upper == "POST" {
-        return state
-            .workspace
-            .provision_workspace()
-            .map_err(|e| (400, e));
+        return state.workspace.provision_workspace().map_err(|e| (400, e));
     }
 
     if path == "/api/workspace/open" && method_upper == "POST" {
@@ -582,7 +1319,10 @@ pub async fn dispatch_api_request(
                 }
             }
         }
-        if let Some(wf) = body_obj.get("provider_wire_format").and_then(|v| v.as_str()) {
+        if let Some(wf) = body_obj
+            .get("provider_wire_format")
+            .and_then(|v| v.as_str())
+        {
             if !wf.trim().is_empty() {
                 updates.insert(
                     "provider_wire_format".to_string(),
@@ -614,7 +1354,10 @@ pub async fn dispatch_api_request(
                 updates.insert("provider_api_url".to_string(), clean.to_string());
             }
         }
-        if let Some(cn) = body_obj.get("custom_provider_name").and_then(|v| v.as_str()) {
+        if let Some(cn) = body_obj
+            .get("custom_provider_name")
+            .and_then(|v| v.as_str())
+        {
             updates.insert("custom_provider_name".to_string(), cn.trim().to_string());
         }
         if let Some(pu) = body_obj.get("custom_portal_url").and_then(|v| v.as_str()) {
@@ -646,14 +1389,8 @@ pub async fn dispatch_api_request(
     }
 
     if path == "/api/feeds" && method_upper == "POST" {
-        let title = body_obj
-            .get("title")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
-        let url = body_obj
-            .get("url")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let title = body_obj.get("title").and_then(|v| v.as_str()).unwrap_or("");
+        let url = body_obj.get("url").and_then(|v| v.as_str()).unwrap_or("");
         let category = body_obj
             .get("category")
             .and_then(|v| v.as_str())
@@ -668,7 +1405,10 @@ pub async fn dispatch_api_request(
             .unwrap_or(true);
 
         if title.trim().is_empty() || url.trim().len() < 4 {
-            return Err((400, "Could not create feed: title and valid url are required.".to_string()));
+            return Err((
+                400,
+                "Could not create feed: title and valid url are required.".to_string(),
+            ));
         }
         let feed = state
             .db
@@ -712,57 +1452,16 @@ pub async fn dispatch_api_request(
             return Err((400, "A feed URL or feed_id is required.".to_string()));
         }
 
-        let mut parsed = fetch_and_parse_feed_with_context(
-            &url_str,
-            feed_id,
-            feed_title_override.as_deref(),
-            max_entries,
-        )
-        .await
-        .map_err(|e| (400, format!("RSS fetch/parse failed: {}", e)))?;
-
-        let known_summaries = state.db.get_known_entry_summaries().map_err(|e| (400, e))?;
-        if let Some(entries) = parsed.get_mut("entries").and_then(|v| v.as_array_mut()) {
-            let mut unseen_indices: Vec<usize> = Vec::new();
-            let mut unseen_batch: Vec<Value> = Vec::new();
-            for (idx, entry) in entries.iter_mut().enumerate() {
-                let uid = entry
-                    .get("entry_uid")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let seen = known_summaries.contains_key(&uid);
-                if let Some(obj) = entry.as_object_mut() {
-                    obj.insert("already_seen".to_string(), Value::Bool(seen));
-                    if let Some(stored_sum) = known_summaries.get(&uid) {
-                        let cur_len = obj
-                            .get("summary")
-                            .and_then(|v| v.as_str())
-                            .map(|s| s.len())
-                            .unwrap_or(0);
-                        if stored_sum.len() > cur_len {
-                            obj.insert("summary".to_string(), Value::String(stored_sum.clone()));
-                        }
-                    }
-                }
-                if !seen {
-                    unseen_indices.push(idx);
-                    unseen_batch.push(entry.clone());
-                }
-            }
-            if !unseen_batch.is_empty() {
-                enrich_entries_missing_abstracts(&mut unseen_batch, &state.enricher_endpoints)
-                    .await;
-                for (pos, orig_idx) in unseen_indices.into_iter().enumerate() {
-                    if let Some(new_sum) = unseen_batch[pos].get("summary").and_then(|v| v.as_str())
-                    {
-                        if let Some(obj) = entries[orig_idx].as_object_mut() {
-                            obj.insert("summary".to_string(), Value::String(new_sum.to_string()));
-                        }
-                    }
-                }
-            }
-        }
+        let parsed = state
+            .preview_feed(
+                &url_str,
+                feed_id,
+                feed_title_override.as_deref(),
+                max_entries,
+                true,
+            )
+            .await
+            .map_err(|e| (400, format!("RSS fetch/parse failed: {}", e)))?;
         return Ok(parsed);
     }
 
@@ -786,561 +1485,27 @@ pub async fn dispatch_api_request(
     }
 
     if path == "/api/feeds/refresh" && method_upper == "POST" {
-        let _refresh_guard = state
-            .try_begin_refresh()
-            .ok_or_else(|| (409, "A feed update is already in progress.".to_string()))?;
-
         let req_feed_id = body_obj.get("feed_id").and_then(|v| v.as_i64());
         let evaluate_unscored_active = body_obj
             .get("evaluate_unscored_active")
             .and_then(json_as_bool)
             .unwrap_or(false);
-
-        let all_feeds = state.db.list_feeds().map_err(|e| (400, e))?;
-        let target_feeds: Vec<Value> = if let Some(fid) = req_feed_id {
-            all_feeds
-                .into_iter()
-                .filter(|f| f.get("id").and_then(|v| v.as_i64()) == Some(fid))
-                .collect()
-        } else {
-            all_feeds
-                .into_iter()
-                .filter(|f| f.get("enabled").and_then(json_as_bool).unwrap_or(false))
-                .collect()
-        };
-
-        if target_feeds.is_empty() && !evaluate_unscored_active {
-            return Err((400, "No enabled RSS feeds to update.".to_string()));
-        }
-
-        let settings = state.db.get_settings().map_err(|e| (400, e))?;
-        let max_per_feed = settings
-            .get("max_entries_per_feed")
-            .and_then(|s| s.parse::<usize>().ok())
-            .unwrap_or(25);
-        let provider_cfg = resolve_active_provider_config(&settings);
-
-        let feeds_total = target_feeds.len();
-        let mut prog = FeedRefreshProgress {
-            active: true,
-            cancelled: false,
-            phase: "fetching_feeds".to_string(),
-            feeds_total,
-            feeds_completed: 0,
-            message: if feeds_total > 0 {
-                format!("Checking {} RSS feed(s) for new papers…", feeds_total)
-            } else {
-                "Checking unscored active papers…".to_string()
-            },
-            ..Default::default()
-        };
-        state.emit_refresh_progress(prog.clone());
-
-        // Stage 1: Fetch enabled RSS feeds concurrently
-        let mut feed_errors: Vec<Value> = Vec::new();
-        let mut feed_fetch_outcomes: Vec<(i64, Option<String>)> = Vec::with_capacity(feeds_total);
-        let mut ordered_feed_entries: Vec<(usize, Vec<Value>)> = Vec::with_capacity(feeds_total);
-
-        if feeds_total > 0 {
-            let sem = Arc::new(Semaphore::new(MAX_CONCURRENT_FEED_FETCHES));
-            let mut join_set = JoinSet::new();
-
-            for (order_idx, f) in target_feeds.iter().enumerate() {
-                let fid = f.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                let furl = f
-                    .get("url")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let ftitle = f
-                    .get("title")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .to_string();
-                let sem_cl = Arc::clone(&sem);
-                join_set.spawn(async move {
-                    let _permit = sem_cl.acquire_owned().await.ok();
-                    let res =
-                        fetch_and_parse_feed(&furl, Some(fid), Some(&ftitle), max_per_feed).await;
-                    (order_idx, fid, ftitle, res)
-                });
-            }
-
-            while let Some(joined) = join_set.join_next().await {
-                if state.refresh_cancel.load(Ordering::Relaxed) {
-                    join_set.abort_all();
-                    prog.cancelled = true;
-                    break;
-                }
-                if let Ok((order_idx, fid, ftitle, res)) = joined {
-                    prog.feeds_completed += 1;
-                    prog.current_item_title = ftitle.clone();
-                    prog.message = format!(
-                        "Fetched {} of {} RSS feed(s)…",
-                        prog.feeds_completed, feeds_total
-                    );
-                    state.emit_refresh_progress(prog.clone());
-
-                    match res {
-                        Ok(parsed) => {
-                            feed_fetch_outcomes.push((fid, None));
-                            let entries_vec = parsed
-                                .get("entries")
-                                .and_then(|v| v.as_array())
-                                .cloned()
-                                .unwrap_or_default();
-                            ordered_feed_entries.push((order_idx, entries_vec));
-                        }
-                        Err(err_msg) => {
-                            feed_fetch_outcomes.push((fid, Some(err_msg.clone())));
-                            feed_errors.push(json!({
-                                "feed_id": fid,
-                                "title": ftitle,
-                                "error": err_msg,
-                            }));
-                        }
-                    }
-                }
-            }
-
-            let _ = state.db.mark_feeds_fetched_bulk(&feed_fetch_outcomes);
-            ordered_feed_entries.sort_by_key(|(idx, _)| *idx);
-        }
-
-        let mut all_parsed_entries: Vec<Value> = Vec::new();
-        for (_idx, batch) in ordered_feed_entries {
-            all_parsed_entries.extend(batch);
-        }
-
-        let total_parsed = all_parsed_entries.len();
-        let mut seen_uids = state.db.get_known_entry_uids().map_err(|e| (400, e))?;
-        let mut unseen_entries: Vec<Value> = Vec::new();
-        for item in all_parsed_entries {
-            let uid = item
-                .get("entry_uid")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if uid.is_empty() || seen_uids.contains(&uid) {
-                continue;
-            }
-            seen_uids.insert(uid);
-            unseen_entries.push(item);
-        }
-
-        let enabled_queries = state.db.list_queries(true).map_err(|e| (400, e))?;
-        let enabled_jev_queries: Vec<Value> = enabled_queries
-            .iter()
-            .filter(|q| {
-                q.get("query_type")
-                    .and_then(|v| v.as_str())
-                    .map(is_jev_query_type)
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-        let enabled_text_queries: Vec<Value> = enabled_queries
-            .iter()
-            .filter(|q| {
-                q.get("query_type")
-                    .and_then(|v| v.as_str())
-                    .map(is_text_query_type)
-                    .unwrap_or(false)
-            })
-            .cloned()
-            .collect();
-
-        let api_key = state
-            .crypto
-            .get_api_key_for_provider(&provider_cfg.provider_id);
-        let effective_key = if let Some(ref k) = api_key {
-            Some(k.clone())
-        } else if !provider_cfg.requires_key {
-            Some(String::new())
-        } else {
-            None
-        };
-
-        let mut text_unscored_evaluated = 0usize;
-        if evaluate_unscored_active && !enabled_text_queries.is_empty() {
-            let text_qids: Vec<i64> = enabled_text_queries
-                .iter()
-                .filter_map(|q| q.get("id").and_then(|v| v.as_i64()))
-                .collect();
-            let missing_text_entries = state
-                .db
-                .get_unscored_active_entries(&text_qids)
-                .map_err(|e| (400, e))?;
-            let missing_eids: Vec<i64> = missing_text_entries
-                .iter()
-                .filter_map(|e| e.get("id").and_then(|v| v.as_i64()))
-                .collect();
-            if !missing_eids.is_empty() {
-                text_unscored_evaluated = state
-                    .db
-                    .evaluate_all_text_queries_for_entries(&missing_eids)
-                    .unwrap_or(0);
-            }
-        }
-
-        // Pre-compute existing unscored active entries if requested so total progress denominator is exact upfront
-        let mut pre_existing_unscored: Vec<(Value, Vec<Value>)> = Vec::new();
-        if evaluate_unscored_active && !enabled_jev_queries.is_empty() {
-            let q_map: HashMap<i64, Value> = enabled_jev_queries
-                .iter()
-                .filter_map(|q| {
-                    q.get("id")
-                        .and_then(|v| v.as_i64())
-                        .map(|id| (id, q.clone()))
-                })
-                .collect();
-            let q_ids: Vec<i64> = q_map.keys().copied().collect();
-            let unscored_active = state
-                .db
-                .get_unscored_active_entries(&q_ids)
-                .map_err(|e| (400, e))?;
-            for entry in unscored_active {
-                let missing_qs: Vec<Value> = entry
-                    .get("missing_query_ids")
-                    .and_then(|v| v.as_array())
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|x| x.as_i64().and_then(|qid| q_map.get(&qid).cloned()))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if !missing_qs.is_empty() {
-                    pre_existing_unscored.push((entry, missing_qs));
-                }
-            }
-        }
-
-        let discovered_new_count = unseen_entries.len();
-        let skipped_prelim = total_parsed.saturating_sub(discovered_new_count);
-
-        // Also check active entries from prior versions whose stored summary was still an un-enriched standfirst/teaser
-        let legacy_active_all = state
-            .db
-            .get_entries_for_abstract_enrichment(
-                "active",
+        let skip_fetching = body_obj
+            .get("skip_fetching")
+            .and_then(json_as_bool)
+            .unwrap_or(false);
+        let skip_scoring = body_obj
+            .get("skip_scoring")
+            .and_then(json_as_bool)
+            .unwrap_or(false);
+        return state
+            .refresh_feeds(
                 req_feed_id,
-                Some(CURRENT_ENRICHER_VERSION),
-            )
-            .map_err(|e| (400, e))?;
-        let all_legacy_checked_ids: Vec<i64> = legacy_active_all
-            .iter()
-            .filter_map(|e| e.get("id").and_then(|v| v.as_i64()))
-            .collect();
-        let legacy_candidates: Vec<Value> = legacy_active_all
-            .into_iter()
-            .filter(|e| {
-                count_entries_needing_enrichment(std::slice::from_ref(e), &state.enricher_endpoints)
-                    > 0
-            })
-            .collect();
-        let legacy_orig_summaries: Vec<(i64, String)> = legacy_candidates
-            .iter()
-            .map(|e| {
-                (
-                    e.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
-                    e.get("summary")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                )
-            })
-            .collect();
-
-        let unseen_len = unseen_entries.len();
-        let mut combined_enrichment_batch = unseen_entries;
-        combined_enrichment_batch.extend(legacy_candidates);
-
-        let abstracts_total = if state.refresh_cancel.load(Ordering::Relaxed) {
-            0
-        } else {
-            count_entries_needing_enrichment(&combined_enrichment_batch, &state.enricher_endpoints)
-        };
-        let planned_jev_total = if !enabled_jev_queries.is_empty() && effective_key.is_some() {
-            discovered_new_count + pre_existing_unscored.len()
-        } else {
-            0
-        };
-        let overall_total_units = abstracts_total + planned_jev_total;
-
-        prog.new_entries_found = discovered_new_count;
-        prog.skipped_known = skipped_prelim;
-        prog.abstracts_total = abstracts_total;
-        prog.jev_total = planned_jev_total;
-        prog.overall_total_units = overall_total_units;
-        prog.overall_completed_units = 0;
-
-        // Stage 2: Check & enrich missing/short/standfirst abstracts with live progress
-        let mut abstracts_enriched = 0usize;
-        if abstracts_total > 0 && !state.refresh_cancel.load(Ordering::Relaxed) {
-            prog.phase = "enriching_abstracts".to_string();
-            prog.current_item_title.clear();
-            prog.message = format!(
-                "Checking & enriching abstracts (0 / {})…",
-                abstracts_total
-            );
-            state.emit_refresh_progress(prog.clone());
-
-            let state_for_cb = state.clone();
-            let mut cb_prog = prog.clone();
-            abstracts_enriched = enrich_entries_missing_abstracts_with_progress(
-                &mut combined_enrichment_batch,
-                &state.enricher_endpoints,
-                Some(&state.refresh_cancel),
-                move |done, total, enriched, title| {
-                    cb_prog.abstracts_completed = done;
-                    cb_prog.abstracts_enriched = enriched;
-                    cb_prog.overall_completed_units = done;
-                    cb_prog.current_item_title = title.to_string();
-                    cb_prog.message = format!(
-                        "Checking & enriching abstracts ({} / {})…",
-                        done, total
-                    );
-                    state_for_cb.emit_refresh_progress(cb_prog.clone());
-                },
+                evaluate_unscored_active,
+                skip_fetching,
+                skip_scoring,
             )
             .await;
-
-            prog.abstracts_completed = state.get_refresh_progress().abstracts_completed;
-            prog.abstracts_enriched = abstracts_enriched;
-            prog.overall_completed_units = prog.abstracts_completed;
-        }
-
-        let enriched_legacy_slice = combined_enrichment_batch.split_off(unseen_len);
-        let unseen_entries = combined_enrichment_batch;
-
-        let mut upgraded_legacy_pairs: Vec<(i64, String)> = Vec::new();
-        for (item, (eid, orig_sum)) in enriched_legacy_slice
-            .iter()
-            .zip(legacy_orig_summaries.iter())
-        {
-            let new_sum = item
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if *eid > 0 && !new_sum.is_empty() && new_sum != *orig_sum {
-                upgraded_legacy_pairs.push((*eid, new_sum));
-            }
-        }
-
-        let repaired_existing_entries = if !state.refresh_cancel.load(Ordering::Relaxed)
-            && (!all_legacy_checked_ids.is_empty() || !upgraded_legacy_pairs.is_empty())
-        {
-            let clear_stale_scores = !enabled_jev_queries.is_empty() && effective_key.is_none();
-            state
-                .db
-                .apply_abstract_enrichment_upgrades(
-                    &all_legacy_checked_ids,
-                    &upgraded_legacy_pairs,
-                    clear_stale_scores,
-                    CURRENT_ENRICHER_VERSION,
-                )
-                .map_err(|e| (400, e))?
-        } else {
-            Vec::new()
-        };
-
-        // Stage 3: Persist new entries in a single SQLite transaction
-        let newly_inserted = if state.refresh_cancel.load(Ordering::Relaxed) && discovered_new_count == 0 {
-            Vec::new()
-        } else {
-            prog.phase = "saving_entries".to_string();
-            state
-                .db
-                .insert_new_entries(&unseen_entries)
-                .map_err(|e| (400, e))?
-        };
-        let skipped_known = total_parsed.saturating_sub(newly_inserted.len());
-        prog.new_entries_found = newly_inserted.len();
-        prog.skipped_known = skipped_known;
-
-        let mut entries_to_evaluate: Vec<(Value, Vec<Value>)> = Vec::new();
-        if !enabled_jev_queries.is_empty() {
-            let mut queued_ids: std::collections::HashSet<i64> = std::collections::HashSet::new();
-            for entry in &newly_inserted {
-                if let Some(eid) = entry.get("id").and_then(|v| v.as_i64()) {
-                    queued_ids.insert(eid);
-                }
-                entries_to_evaluate.push((entry.clone(), enabled_jev_queries.clone()));
-            }
-            // Re-evaluate any pre-existing active entries whose abstract was just repaired from a standfirst!
-            for entry in &repaired_existing_entries {
-                let eid = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                if eid > 0 && queued_ids.insert(eid) {
-                    entries_to_evaluate.push((entry.clone(), enabled_jev_queries.clone()));
-                }
-            }
-            for (entry, missing_qs) in pre_existing_unscored {
-                let eid = entry.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                if !queued_ids.contains(&eid) {
-                    entries_to_evaluate.push((entry, missing_qs));
-                }
-            }
-        }
-
-        let mut evaluated_count = if enabled_jev_queries.is_empty() && !enabled_text_queries.is_empty() {
-            newly_inserted.len() + repaired_existing_entries.len() + text_unscored_evaluated
-        } else {
-            0usize
-        };
-        let mut evaluation_errors: Vec<Value> = Vec::new();
-
-        // Stage 4: Concurrent Jev ranking with pooled HTTP client & live progress
-        if !entries_to_evaluate.is_empty()
-            && !enabled_jev_queries.is_empty()
-            && !state.refresh_cancel.load(Ordering::Relaxed)
-        {
-            if let Some(ref key_str) = effective_key {
-                let actual_jev_total = entries_to_evaluate.len();
-                prog.jev_total = actual_jev_total;
-                prog.overall_total_units = prog.abstracts_completed + actual_jev_total;
-                prog.phase = "scoring_jev".to_string();
-                prog.current_item_title.clear();
-                prog.message = format!(
-                    "Ranking papers with Jev (0 / {})…",
-                    actual_jev_total
-                );
-                state.emit_refresh_progress(prog.clone());
-
-                let jev_client =
-                    build_jev_http_client(&provider_cfg).map_err(|e| (400, e))?;
-                let jev_concurrency = if provider_cfg.provider_id == "local-decider" {
-                    1usize
-                } else {
-                    MAX_CONCURRENT_CLOUD_JEV_EVALS
-                };
-                let sem = Arc::new(Semaphore::new(jev_concurrency));
-                let shared_cfg = Arc::new(provider_cfg.clone());
-                let shared_key = Arc::new(key_str.clone());
-                let mut join_set = JoinSet::new();
-
-                for (entry_obj, qs) in entries_to_evaluate {
-                    if state.refresh_cancel.load(Ordering::Relaxed) {
-                        prog.cancelled = true;
-                        break;
-                    }
-                    let sem_cl = Arc::clone(&sem);
-                    let cli = jev_client.clone();
-                    let cfg_cl = Arc::clone(&shared_cfg);
-                    let key_cl = Arc::clone(&shared_key);
-                    let cancel_cl = Arc::clone(&state.refresh_cancel);
-                    join_set.spawn(async move {
-                        let Ok(_permit) = sem_cl.acquire_owned().await else {
-                            return None;
-                        };
-                        if cancel_cl.load(Ordering::Relaxed) {
-                            return None;
-                        }
-                        let eid = entry_obj.get("id").and_then(|v| v.as_i64()).unwrap_or(0);
-                        let etitle = entry_obj
-                            .get("title")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("")
-                            .to_string();
-                        let res = evaluate_entry_queries_with_client(
-                            &cli,
-                            &entry_obj,
-                            &qs,
-                            &key_cl,
-                            &cfg_cl,
-                        )
-                        .await;
-                        Some((eid, etitle, res))
-                    });
-                }
-
-                while let Some(joined) = join_set.join_next().await {
-                    if state.refresh_cancel.load(Ordering::Relaxed) {
-                        prog.cancelled = true;
-                        join_set.abort_all();
-                        break;
-                    }
-                    let Ok(Some((eid, etitle, eval_res))) = joined else {
-                        continue;
-                    };
-                    match eval_res {
-                        Ok(scores) => {
-                            if let Err(e) = state.db.save_entry_scores(eid, &scores) {
-                                evaluation_errors.push(json!({
-                                    "entry_id": eid,
-                                    "title": etitle.clone(),
-                                    "error": e,
-                                }));
-                            } else {
-                                evaluated_count += 1;
-                            }
-                        }
-                        Err(e) => {
-                            evaluation_errors.push(json!({
-                                "entry_id": eid,
-                                "title": etitle.clone(),
-                                "error": e,
-                            }));
-                        }
-                    }
-                    prog.jev_completed += 1;
-                    prog.overall_completed_units = prog.abstracts_completed + prog.jev_completed;
-                    prog.current_item_title = etitle;
-                    prog.message = format!(
-                        "Ranking papers with Jev ({} / {})…",
-                        prog.jev_completed, actual_jev_total
-                    );
-                    state.emit_refresh_progress(prog.clone());
-                }
-            } else {
-                evaluation_errors.push(json!({
-                    "entry_id": Value::Null,
-                    "title": "API Key Locked",
-                    "error": format!(
-                        "Fetched {} new entries, but the {} API key is locked. Unlock your API key and click 'Score Unscored Active' to rank them.",
-                        newly_inserted.len(),
-                        provider_cfg.provider_name
-                    ),
-                }));
-            }
-        }
-
-        let was_cancelled = state.refresh_cancel.load(Ordering::Relaxed);
-        prog.cancelled = was_cancelled;
-        prog.active = false;
-        prog.phase = "done".to_string();
-        if !was_cancelled {
-            prog.overall_completed_units = prog.overall_total_units;
-        }
-        prog.current_item_title.clear();
-        prog.message = if was_cancelled {
-            format!(
-                "Update cancelled ({} new saved, {} ranked).",
-                newly_inserted.len(),
-                evaluated_count
-            )
-        } else {
-            format!(
-                "Complete: {} new entries, {} ranked by Jev.",
-                newly_inserted.len(),
-                evaluated_count
-            )
-        };
-        state.emit_refresh_progress(prog);
-
-        let counts = state.db.get_counts().map_err(|e| (400, e))?;
-        return Ok(json!({
-            "feeds_fetched": feeds_total,
-            "feed_errors": feed_errors,
-            "total_parsed": total_parsed,
-            "skipped_known": skipped_known,
-            "newly_inserted": newly_inserted.len(),
-            "abstracts_enriched": abstracts_enriched,
-            "entries_evaluated": evaluated_count,
-            "evaluation_errors": evaluation_errors,
-            "cancelled": was_cancelled,
-            "counts": counts,
-        }));
     }
 
     if let Some(rest) = path.strip_prefix("/api/feeds/") {
@@ -1378,10 +1543,7 @@ pub async fn dispatch_api_request(
     }
 
     if path == "/api/queries" && method_upper == "POST" {
-        let name = body_obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let name = body_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let query_type = body_obj
             .get("query_type")
             .and_then(|v| v.as_str())
@@ -1524,10 +1686,7 @@ pub async fn dispatch_api_request(
     }
 
     if path == "/api/rankings" && method_upper == "POST" {
-        let name = body_obj
-            .get("name")
-            .and_then(|v| v.as_str())
-            .unwrap_or("");
+        let name = body_obj.get("name").and_then(|v| v.as_str()).unwrap_or("");
         let query_ids: Vec<i64> = body_obj
             .get("query_ids")
             .and_then(|v| v.as_array())
@@ -1727,55 +1886,10 @@ pub async fn dispatch_api_request(
             .and_then(|v| v.as_str())
             .unwrap_or("active");
         let feed_id = body_obj.get("feed_id").and_then(|v| v.as_i64());
-        let mut batch = state
-            .db
-            .get_entries_for_abstract_enrichment(status, feed_id, None)
-            .map_err(|e| (400, e))?;
-        let orig_map: Vec<(i64, String)> = batch
-            .iter()
-            .map(|e| {
-                (
-                    e.get("id").and_then(|v| v.as_i64()).unwrap_or(0),
-                    e.get("summary")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .to_string(),
-                )
-            })
-            .collect();
-        let checked_candidates =
-            count_entries_needing_enrichment(&batch, &state.enricher_endpoints);
-        let enriched_count =
-            enrich_entries_missing_abstracts(&mut batch, &state.enricher_endpoints).await;
-        let mut upgraded_pairs: Vec<(i64, String)> = Vec::new();
-        let mut checked_ids: Vec<i64> = Vec::with_capacity(orig_map.len());
-        for (item, (eid, orig_sum)) in batch.iter().zip(orig_map.iter()) {
-            if *eid > 0 {
-                checked_ids.push(*eid);
-            }
-            let new_sum = item
-                .get("summary")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            if *eid > 0 && !new_sum.is_empty() && new_sum != *orig_sum {
-                upgraded_pairs.push((*eid, new_sum));
-            }
-        }
-        state
-            .db
-            .apply_abstract_enrichment_upgrades(
-                &checked_ids,
-                &upgraded_pairs,
-                false,
-                CURRENT_ENRICHER_VERSION,
-            )
-            .map_err(|e| (400, e))?;
-        return Ok(json!({
-            "checked_candidates": checked_candidates,
-            "enriched_count": enriched_count,
-            "updated_entry_ids": upgraded_pairs.iter().map(|(id, _)| *id).collect::<Vec<i64>>(),
-        }));
+        return state
+            .enrich_stored_entries(status, feed_id)
+            .await
+            .map_err(|e| (400, e));
     }
 
     if let Some(rest) = path.strip_prefix("/api/entries/") {
@@ -2018,6 +2132,179 @@ pub async fn dispatch_api_request(
         return Ok(json!({ "ranking": ranking, "counts": counts }));
     }
 
+    if path == "/api/agent/entries" && method_upper == "GET" {
+        let agent = crate::agent_cli::AgentAPI::from_state(state.clone());
+        let fmt_raw = query_params
+            .get("format")
+            .map(|s| s.as_str())
+            .unwrap_or("json");
+        let norm_fmt = crate::agent_cli::validate_output_format(fmt_raw).map_err(|e| (400, e))?;
+        let ranking = query_params
+            .get("ranking")
+            .or_else(|| query_params.get("ranking_id"))
+            .cloned();
+
+        let mut bundle = if let Some(ids_raw) = query_params
+            .get("ids")
+            .or_else(|| query_params.get("id"))
+            .filter(|s| !s.trim().is_empty())
+        {
+            agent
+                .get_entries_by_refs(
+                    std::slice::from_ref(ids_raw),
+                    ranking.as_deref(),
+                    norm_fmt == "full-json",
+                )
+                .map_err(|e| (400, e))?
+        } else {
+            let status = query_params
+                .get("status")
+                .cloned()
+                .unwrap_or_else(|| "active".to_string());
+            let feed_ids = if let Some(fids_raw) = query_params.get("feed_ids") {
+                let parsed: Vec<i64> = fids_raw
+                    .split(',')
+                    .filter_map(|p| p.trim().parse::<i64>().ok())
+                    .collect();
+                if parsed.is_empty() {
+                    None
+                } else {
+                    Some(parsed)
+                }
+            } else {
+                query_params
+                    .get("feed_id")
+                    .and_then(|s| s.parse::<i64>().ok())
+                    .map(|fid| vec![fid])
+            };
+            let search = query_params
+                .get("search")
+                .cloned()
+                .filter(|s| !s.trim().is_empty());
+            let min_score = query_params
+                .get("min_score")
+                .and_then(|s| s.parse::<f64>().ok());
+            let min_relevance = query_params
+                .get("min_relevance")
+                .and_then(|s| s.parse::<f64>().ok());
+            let offset = query_params
+                .get("offset")
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(0);
+            let limit = query_params
+                .get("limit")
+                .and_then(|s| s.parse::<usize>().ok());
+            let opts = crate::agent_cli::EntryListOptions {
+                status,
+                ranking,
+                feed_ids,
+                search,
+                min_score,
+                min_relevance,
+                scored_only: query_params
+                    .get("scored_only")
+                    .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
+                unscored_only: query_params
+                    .get("unscored_only")
+                    .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
+                    .unwrap_or(false),
+                offset,
+                limit,
+                include_snapshots: norm_fmt == "full-json",
+            };
+            agent.retrieve_ranked_bundle(&opts).map_err(|e| (400, e))?
+        };
+
+        if norm_fmt == "markdown" {
+            let md = crate::agent_cli::format_agent_bundle_as_markdown(&bundle, None);
+            if let Some(obj) = bundle.as_object_mut() {
+                obj.insert("format".to_string(), json!("markdown"));
+                obj.insert("markdown".to_string(), json!(md));
+            }
+        } else if norm_fmt == "jsonl" {
+            let jsonl = crate::agent_cli::format_agent_bundle_as_jsonl(&bundle);
+            if let Some(obj) = bundle.as_object_mut() {
+                obj.insert("format".to_string(), json!("jsonl"));
+                obj.insert("jsonl".to_string(), json!(jsonl));
+            }
+        }
+        return Ok(bundle);
+    }
+
+    if path == "/api/agent/entries/archive" && method_upper == "POST" {
+        let agent = crate::agent_cli::AgentAPI::from_state(state.clone());
+        let parse_ref_vec = |key: &str| -> Vec<String> {
+            match body_obj.get(key) {
+                Some(Value::Array(arr)) => arr
+                    .iter()
+                    .filter_map(|x| {
+                        if let Some(i) = x.as_i64() {
+                            Some(i.to_string())
+                        } else {
+                            x.as_str().map(|s| s.to_string())
+                        }
+                    })
+                    .collect(),
+                Some(Value::String(s)) => vec![s.clone()],
+                Some(Value::Number(n)) => vec![n.to_string()],
+                _ => Vec::new(),
+            }
+        };
+        let mut ids = parse_ref_vec("ids");
+        if ids.is_empty() {
+            ids = parse_ref_vec("id");
+        }
+        if ids.is_empty() {
+            ids = parse_ref_vec("entry_ids");
+        }
+        let mut except = parse_ref_vec("except");
+        if except.is_empty() {
+            except = parse_ref_vec("keep");
+        }
+        let req = crate::agent_cli::ArchiveRequest {
+            ids,
+            all: body_obj.get("all").and_then(json_as_bool).unwrap_or(false),
+            except,
+            below_score: body_obj.get("below_score").and_then(|v| v.as_f64()),
+            below_relevance: body_obj.get("below_relevance").and_then(|v| v.as_f64()),
+            ranking: body_obj
+                .get("ranking")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string()),
+            feed_id: body_obj.get("feed_id").and_then(|v| v.as_i64()),
+            dry_run: body_obj
+                .get("dry_run")
+                .and_then(json_as_bool)
+                .unwrap_or(false),
+        };
+        return agent.archive_entries(&req).map_err(|e| (400, e));
+    }
+
+    if path == "/api/agent/entries/unarchive" && method_upper == "POST" {
+        let agent = crate::agent_cli::AgentAPI::from_state(state.clone());
+        let ids: Vec<String> = match body_obj
+            .get("ids")
+            .or_else(|| body_obj.get("id"))
+            .or_else(|| body_obj.get("entry_ids"))
+        {
+            Some(Value::Array(arr)) => arr
+                .iter()
+                .filter_map(|x| {
+                    if let Some(i) = x.as_i64() {
+                        Some(i.to_string())
+                    } else {
+                        x.as_str().map(|s| s.to_string())
+                    }
+                })
+                .collect(),
+            Some(Value::String(s)) => vec![s.clone()],
+            Some(Value::Number(n)) => vec![n.to_string()],
+            _ => Vec::new(),
+        };
+        return agent.unarchive_entries(&ids).map_err(|e| (400, e));
+    }
+
     // --- TOML Config Export / Import Endpoints ---
     if path == "/api/config/export" && method_upper == "GET" {
         let (toml_text, feeds_count, rules_count, rankings_count) =
@@ -2057,8 +2344,12 @@ pub async fn dispatch_api_request(
         }
         let (toml_text, feeds_count, rules_count, rankings_count) =
             export_to_toml_with_counts(&state.db).map_err(|e| (400, e))?;
-        std::fs::write(&target_path, &toml_text)
-            .map_err(|e| (400, format!("Failed to write '{}': {}", target_path.display(), e)))?;
+        std::fs::write(&target_path, &toml_text).map_err(|e| {
+            (
+                400,
+                format!("Failed to write '{}': {}", target_path.display(), e),
+            )
+        })?;
         return Ok(json!({
             "exported": true,
             "path": target_path.to_string_lossy(),
@@ -2073,10 +2364,17 @@ pub async fn dispatch_api_request(
             t.to_string()
         } else if let Some(p) = body_obj.get("path").and_then(|v| v.as_str()) {
             let resolved = expand_tilde(p.trim());
-            std::fs::read_to_string(&resolved)
-                .map_err(|e| (400, format!("Failed to read '{}': {}", resolved.display(), e)))?
+            std::fs::read_to_string(&resolved).map_err(|e| {
+                (
+                    400,
+                    format!("Failed to read '{}': {}", resolved.display(), e),
+                )
+            })?
         } else {
-            return Err((400, "Provide either 'toml' text or a 'path' to preview.".to_string()));
+            return Err((
+                400,
+                "Provide either 'toml' text or a 'path' to preview.".to_string(),
+            ));
         };
         let preview = preview_toml_import(&state.db, &raw_toml).map_err(|e| (400, e))?;
         return Ok(serde_json::to_value(preview).unwrap_or_else(|_| json!({})));
@@ -2087,10 +2385,17 @@ pub async fn dispatch_api_request(
             t.to_string()
         } else if let Some(p) = body_obj.get("path").and_then(|v| v.as_str()) {
             let resolved = expand_tilde(p.trim());
-            std::fs::read_to_string(&resolved)
-                .map_err(|e| (400, format!("Failed to read '{}': {}", resolved.display(), e)))?
+            std::fs::read_to_string(&resolved).map_err(|e| {
+                (
+                    400,
+                    format!("Failed to read '{}': {}", resolved.display(), e),
+                )
+            })?
         } else {
-            return Err((400, "Provide either 'toml' text or a 'path' to import.".to_string()));
+            return Err((
+                400,
+                "Provide either 'toml' text or a 'path' to import.".to_string(),
+            ));
         };
 
         let override_all = body_obj
@@ -2142,7 +2447,10 @@ pub async fn dispatch_api_request(
         return Ok(out);
     }
 
-    Err((404, format!("Endpoint not found: {} {}", method_upper, path)))
+    Err((
+        404,
+        format!("Endpoint not found: {} {}", method_upper, path),
+    ))
 }
 
 async fn fetch_and_parse_feed_with_context(
@@ -2151,13 +2459,7 @@ async fn fetch_and_parse_feed_with_context(
     feed_title_override: Option<&str>,
     max_entries: usize,
 ) -> Result<Value, String> {
-    fetch_and_parse_feed(
-        url,
-        feed_id,
-        feed_title_override,
-        max_entries,
-    )
-    .await
+    fetch_and_parse_feed(url, feed_id, feed_title_override, max_entries).await
 }
 
 #[cfg(all(feature = "desktop", not(test)))]
@@ -2259,8 +2561,8 @@ async fn handle_api(
 
     match result {
         Ok(val) => {
-            let is_refresh_route = uri.path().starts_with("/api/feeds/refresh");
-            if is_mutation && !is_refresh_route && !st.app_state.is_refreshing_feeds() {
+            let is_cancel_route = uri.path() == "/api/feeds/refresh/cancel";
+            if is_mutation && !is_cancel_route && !st.app_state.is_refreshing_feeds() {
                 st.app_state
                     .emit_ui_event("db-updated", json!({ "source": "http" }));
             }
@@ -2883,7 +3185,8 @@ mod tests {
             .unwrap();
         let eid = entries[0]["id"].as_i64().unwrap();
 
-        let norm_res = normalize_jev_answer(&q1, &json!({"noul": 0.92, "confidence": 0.95})).unwrap();
+        let norm_res =
+            normalize_jev_answer(&q1, &json!({"noul": 0.92, "confidence": 0.95})).unwrap();
         let mut score_map = HashMap::new();
         score_map.insert(q1_id, norm_res);
         db.save_entry_scores(eid, &score_map).unwrap();
@@ -2971,9 +3274,15 @@ mod tests {
         db.set_entry_status(recent_arch_id, "archived").unwrap();
 
         let now = Utc::now();
-        let ts_35_days_ago = (now - ChronoDuration::days(35)).format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
-        let ts_10_days_ago = (now - ChronoDuration::days(10)).format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
-        let ts_45_days_ago = (now - ChronoDuration::days(45)).format("%Y-%m-%dT%H:%M:%S+00:00").to_string();
+        let ts_35_days_ago = (now - ChronoDuration::days(35))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        let ts_10_days_ago = (now - ChronoDuration::days(10))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
+        let ts_45_days_ago = (now - ChronoDuration::days(45))
+            .format("%Y-%m-%dT%H:%M:%S+00:00")
+            .to_string();
 
         db.update_entry_timestamps_for_test(old_arch_id, Some(&ts_35_days_ago), &ts_35_days_ago)
             .unwrap();
@@ -2989,7 +3298,10 @@ mod tests {
 
         let remaining_archived = db_reopened.list_entries("archived", None, None).unwrap();
         assert_eq!(remaining_archived.len(), 1);
-        assert_eq!(remaining_archived[0]["id"].as_i64().unwrap(), recent_arch_id);
+        assert_eq!(
+            remaining_archived[0]["id"].as_i64().unwrap(),
+            recent_arch_id
+        );
 
         let _ = std::fs::remove_dir_all(&base_path);
     }
@@ -2999,7 +3311,12 @@ mod tests {
         let base_path = create_temp_dir("reset");
         let db = Database::new(base_path.join("reset.db"), false).unwrap();
         let feed = db
-            .create_feed("Quantum Bio", "https://example.org/rss.xml", "Biology", true)
+            .create_feed(
+                "Quantum Bio",
+                "https://example.org/rss.xml",
+                "Biology",
+                true,
+            )
             .unwrap();
         let fid = feed["id"].as_i64().unwrap();
 
@@ -3053,18 +3370,23 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(ws_status["data_dir"], folder_a.to_string_lossy().as_ref());
-        assert!(folder_a
-            .join(".agents/skills/manage-rss-feeds/SKILL.md")
-            .exists());
-        assert!(folder_a
-            .join(".agents/skills/manage-text-queries/SKILL.md")
-            .exists());
-        assert!(folder_a
-            .join(".agents/skills/manage-decision-queries/SKILL.md")
-            .exists());
-        assert!(folder_a
-            .join(".agents/skills/import-export-config/SKILL.md")
-            .exists());
+        assert_eq!(ws_status["skills_provisioned"], true);
+        for slug in [
+            "refresh-and-rank",
+            "retrieve-ranked-items",
+            "archive-items",
+            "manage-rss-feeds",
+            "manage-text-queries",
+            "manage-decision-queries",
+            "import-export-config",
+        ] {
+            assert!(
+                folder_a
+                    .join(format!(".agents/skills/{slug}/SKILL.md"))
+                    .exists(),
+                "Missing skill {slug} in folder_a"
+            );
+        }
         assert!(folder_a.join("AGENTS.md").exists());
         assert!(folder_a.join("GEMINI.md").exists());
         assert!(folder_a.join("CLAUDE.md").exists());
@@ -3081,20 +3403,27 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(switched["data_dir"], folder_b.to_string_lossy().as_ref());
-        assert!(folder_b
-            .join(".agents/skills/manage-rss-feeds/SKILL.md")
-            .exists());
-        assert!(folder_b
-            .join(".agents/skills/manage-text-queries/SKILL.md")
-            .exists());
-        assert!(folder_b
-            .join(".agents/skills/manage-decision-queries/SKILL.md")
-            .exists());
-        assert!(folder_b
-            .join(".agents/skills/import-export-config/SKILL.md")
-            .exists());
+        assert_eq!(switched["skills_provisioned"], true);
+        for slug in [
+            "refresh-and-rank",
+            "retrieve-ranked-items",
+            "archive-items",
+            "manage-rss-feeds",
+            "manage-text-queries",
+            "manage-decision-queries",
+            "import-export-config",
+        ] {
+            assert!(
+                folder_b
+                    .join(format!(".agents/skills/{slug}/SKILL.md"))
+                    .exists(),
+                "Missing skill {slug} in folder_b"
+            );
+        }
         assert!(folder_b.join("rss-dr4s").exists());
         assert!(folder_b.join("rss_ranking.db").exists());
+        assert_eq!(state.db.get_db_path(), folder_b.join("rss_ranking.db"));
+        assert!(!folder_b.join("smart_rss.db").exists());
 
         let _ = std::fs::remove_dir_all(&base_path);
     }
@@ -3171,7 +3500,10 @@ mod tests {
             r_after_nanogpt["active_provider"]["api_url"],
             "https://api.nano-gpt.com/api/v1/systemone"
         );
-        assert_eq!(r_after_nanogpt["active_provider"]["model"], "typesafe/jev-1.14");
+        assert_eq!(
+            r_after_nanogpt["active_provider"]["model"],
+            "typesafe/jev-1.14"
+        );
 
         // Lock & unlock and verify BOTH OpenRouter and NanoGPT keys are preserved in encrypted store
         dispatch_api_request(&state, "POST", "/api/auth/lock", None)
@@ -3187,7 +3519,10 @@ mod tests {
         .unwrap();
 
         assert_eq!(
-            state.crypto.get_api_key_for_provider("openrouter").as_deref(),
+            state
+                .crypto
+                .get_api_key_for_provider("openrouter")
+                .as_deref(),
             Some("sk-or-v1-openrouter-key-1111")
         );
         assert_eq!(
@@ -3243,14 +3578,18 @@ mod tests {
         let migrated_settings = reopened.get_settings().unwrap();
         let resolved = resolve_active_provider_config(&migrated_settings);
         assert_eq!(resolved.provider_id, "nanogpt");
-        assert_eq!(resolved.api_url, "https://api.nano-gpt.com/api/v1/systemone");
+        assert_eq!(
+            resolved.api_url,
+            "https://api.nano-gpt.com/api/v1/systemone"
+        );
         assert_eq!(resolved.model, "typesafe/jev-1.14");
 
         let _ = std::fs::remove_dir_all(&base_path);
     }
 
     #[tokio::test]
-    async fn test_wire_format_compatibility_across_nanogpt_typesafe_perplexity_and_openai_decisions() {
+    async fn test_wire_format_compatibility_across_nanogpt_typesafe_perplexity_and_openai_decisions(
+    ) {
         use axum::{routing::post, Json};
 
         // Start a local mock server implementing both SystemOne (NanoGPT / TypeSafe / Perplexity) and OpenAI /v1/decisions
@@ -3265,7 +3604,10 @@ mod tests {
                     let mut answers = serde_json::Map::new();
                     for (k, q) in qs {
                         if q["type"] == "noul" {
-                            answers.insert(k.clone(), json!({ "type": "noul", "noul": 0.88, "confidence": 0.92 }));
+                            answers.insert(
+                                k.clone(),
+                                json!({ "type": "noul", "noul": 0.88, "confidence": 0.92 }),
+                            );
                         } else {
                             // TypeSafe /v1/systemone returns index-keyed probabilities + object legend
                             answers.insert(
@@ -3316,7 +3658,10 @@ mod tests {
                 post(|Json(body): Json<Value>| async move {
                     // Verify OpenAI /v1/decisions wire format: string input + questions array with predicate & levels
                     assert_eq!(body["model"], "gpt-6-luna");
-                    assert!(body["input"].as_str().unwrap().contains("Title: Cortical Dynamics"));
+                    assert!(body["input"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Title: Cortical Dynamics"));
                     let qs = body["questions"].as_array().unwrap();
                     let mut answers_arr = Vec::new();
                     for q in qs {
@@ -3470,10 +3815,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(
-            f1["feed"]["tags"],
-            json!(["neuroscience", "peer-reviewed"])
-        );
+        assert_eq!(f1["feed"]["tags"], json!(["neuroscience", "peer-reviewed"]));
 
         let f2 = dispatch_api_request(
             &state_src,
@@ -3754,7 +4096,10 @@ instructions = "Is this paper a review article?"
             prov_out["active_provider"]["api_url"],
             "https://jev.example.org/api/alpha/decisions"
         );
-        assert_eq!(prov_out["active_provider"]["model"], "typesafe/jev-custom-9");
+        assert_eq!(
+            prov_out["active_provider"]["model"],
+            "typesafe/jev-custom-9"
+        );
 
         // 2. CLI feeds add with --tags
         let add_args = CliArgs::try_parse_from([
@@ -4547,7 +4892,10 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         let queries_v3 = db_v3.list_queries(false).unwrap();
         assert_eq!(queries_v3.len(), 2);
         let settings_v3 = db_v3.get_settings().unwrap();
-        assert_eq!(settings_v3.get("ai_provider").map(|s| s.as_str()), Some("nanogpt"));
+        assert_eq!(
+            settings_v3.get("ai_provider").map(|s| s.as_str()),
+            Some("nanogpt")
+        );
         assert_eq!(
             settings_v3.get("jev_model").map(|s| s.as_str()),
             Some("surogate/rune-26b-a4b")
@@ -4690,9 +5038,8 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         let db_path = state.db.get_db_path();
 
         let mut watcher_last_sig = db_files_signature(&db_path);
-        assert!(
-            !state.should_emit_external_fs_update(db_files_signature(&db_path), &mut watcher_last_sig)
-        );
+        assert!(!state
+            .should_emit_external_fs_update(db_files_signature(&db_path), &mut watcher_last_sig));
 
         // 1. Internal UI mutation (wrapped with begin_internal_mutation) MUST NOT trigger fs-watcher echo
         {
@@ -4902,10 +5249,9 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         assert_eq!(final_prog["overall_total_units"], 4);
 
         // Verify cancel endpoint sets cancellation flag cleanly
-        let cancel_res =
-            dispatch_api_request(&state, "POST", "/api/feeds/refresh/cancel", None)
-                .await
-                .unwrap();
+        let cancel_res = dispatch_api_request(&state, "POST", "/api/feeds/refresh/cancel", None)
+            .await
+            .unwrap();
         assert_eq!(cancel_res["cancelling"], true);
 
         let _ = std::fs::remove_dir_all(&base_path);
@@ -5376,9 +5722,10 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
             .clone();
 
         // Verify pre-seeded entries (active AND archived) were scored immediately with 0 API calls!
-        let active_before_refresh = dispatch_api_request(&state, "GET", "/api/entries?status=active", None)
-            .await
-            .unwrap();
+        let active_before_refresh =
+            dispatch_api_request(&state, "GET", "/api/entries?status=active", None)
+                .await
+                .unwrap();
         let act_arr = active_before_refresh["entries"].as_array().unwrap();
         assert_eq!(act_arr.len(), 2);
         // seed_1 matches Jane Doe (+2.0) + Sofia Muller (+1.5, NFD!) + neur* (+2.5) + C Doe (0) + Erratum (0) = 6.0
@@ -5429,13 +5776,21 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         .await
         .unwrap();
         assert_eq!(refresh_res["newly_inserted"], 2);
-        assert_eq!(refresh_res["evaluation_errors"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            refresh_res["evaluation_errors"].as_array().unwrap().len(),
+            0
+        );
 
         let all_active = state.db.list_entries("active", None, None).unwrap();
         assert_eq!(all_active.len(), 4);
         let live_1 = all_active
             .iter()
-            .find(|e| e["title"].as_str().unwrap().contains("Recurrent neural dynamics"))
+            .find(|e| {
+                e["title"]
+                    .as_str()
+                    .unwrap()
+                    .contains("Recurrent neural dynamics")
+            })
             .unwrap();
         let live_2 = all_active
             .iter()
@@ -5614,7 +5969,14 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         // Create 4 queries (2 Jev + 2 Text)
         let q_neuro = state
             .db
-            .create_query("Neuroscience Core", "noul", "Is this neuroscience?", &json!({}), 1.0, true)
+            .create_query(
+                "Neuroscience Core",
+                "noul",
+                "Is this neuroscience?",
+                &json!({}),
+                1.0,
+                true,
+            )
             .unwrap()["id"]
             .as_i64()
             .unwrap();
@@ -5763,7 +6125,13 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         let tab1_entries = tab1_res["entries"].as_array().unwrap();
         assert_eq!(tab1_entries[0]["entry_uid"], "p_primate");
         assert_eq!(tab1_entries[0]["query_scores"].as_array().unwrap().len(), 2);
-        assert_eq!(tab1_entries[0]["all_query_scores"].as_array().unwrap().len(), 4);
+        assert_eq!(
+            tab1_entries[0]["all_query_scores"]
+                .as_array()
+                .unwrap()
+                .len(),
+            4
+        );
         // p_primate on Tab 1: 1.0*0.90 + 3.0*0.95 = 0.90 + 2.85 = 3.75 / 4.0
         assert!((tab1_entries[0]["weighted_score"].as_f64().unwrap() - 3.75).abs() < 1e-3);
 
@@ -5839,7 +6207,9 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
             format!("/api/entries?status=active&ranking_id={rk1_id}"),
             format!("/api/entries?status=active&ranking_id={rk2_id}"),
         ] {
-            let r = dispatch_api_request(&state, "GET", &url, None).await.unwrap();
+            let r = dispatch_api_request(&state, "GET", &url, None)
+                .await
+                .unwrap();
             let ids: Vec<i64> = r["entries"]
                 .as_array()
                 .unwrap()
@@ -6002,7 +6372,10 @@ Two-photon imaging reveals how astrocytes regulate spine remodeling during sleep
         assert_eq!(import_res["rankings_added"], 2);
         let imported_rankings = fresh_state.db.list_rankings().unwrap();
         assert_eq!(imported_rankings.len(), 2);
-        assert_eq!(imported_rankings[0]["query_ids"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            imported_rankings[0]["query_ids"].as_array().unwrap().len(),
+            2
+        );
 
         // Partial/selective TOML import where [[rankings]] references kept + overridden + new + unknown rules
         let mixed_toml = r#"
@@ -6051,13 +6424,25 @@ rules = ["Neuroscience Core", "Plasticity Keywords", "Author Watchlist", "Ghost 
         assert_eq!(mixed_apply["rules_skipped"], 1);
         assert_eq!(mixed_apply["rankings_overridden"], 1);
         let fresh_queries = fresh_state.db.list_queries(false).unwrap();
-        let kept_neuro = fresh_queries.iter().find(|q| q["name"] == "Neuroscience Core").unwrap();
+        let kept_neuro = fresh_queries
+            .iter()
+            .find(|q| q["name"] == "Neuroscience Core")
+            .unwrap();
         assert!((kept_neuro["weight"].as_f64().unwrap() - 1.0).abs() < 1e-4);
-        let ov_plast = fresh_queries.iter().find(|q| q["name"] == "Plasticity Keywords").unwrap();
+        let ov_plast = fresh_queries
+            .iter()
+            .find(|q| q["name"] == "Plasticity Keywords")
+            .unwrap();
         assert!((ov_plast["weight"].as_f64().unwrap() - 4.5).abs() < 1e-4);
-        let new_auth = fresh_queries.iter().find(|q| q["name"] == "Author Watchlist").unwrap();
+        let new_auth = fresh_queries
+            .iter()
+            .find(|q| q["name"] == "Author Watchlist")
+            .unwrap();
         let fresh_rks = fresh_state.db.list_rankings().unwrap();
-        let ov_rk = fresh_rks.iter().find(|r| r["name"] == "Spiking & Plasticity").unwrap();
+        let ov_rk = fresh_rks
+            .iter()
+            .find(|r| r["name"] == "Spiking & Plasticity")
+            .unwrap();
         assert_eq!(
             ov_rk["query_ids"],
             json!([
@@ -6092,7 +6477,10 @@ rules = ["Neuroscience Core", "Plasticity Keywords", "Author Watchlist", "Ghost 
                 .unwrap()
                 .to_str()
                 .unwrap();
-            assert!(ct.contains(expected_ct), "Unexpected Content-Type '{ct}' for {asset_path}");
+            assert!(
+                ct.contains(expected_ct),
+                "Unexpected Content-Type '{ct}' for {asset_path}"
+            );
         }
 
         // Deleting a query cleans its ID from rankings automatically
@@ -6240,7 +6628,10 @@ rules = ["Neuroscience Core", "Plasticity Keywords", "Author Watchlist", "Ghost 
                 .await
                 .unwrap();
             assert_eq!(res["entries"][0]["entry_uid"], "e_author_only");
-            assert_eq!(res["entries"][0]["query_scores"].as_array().unwrap().len(), 1);
+            assert_eq!(
+                res["entries"][0]["query_scores"].as_array().unwrap().len(),
+                1
+            );
             assert_eq!(
                 res["entries"][0]["all_query_scores"]
                     .as_array()
@@ -6303,7 +6694,10 @@ rules = ["Neuroscience Core", "Plasticity Keywords", "Author Watchlist", "Ghost 
             .await
             .unwrap();
         assert_eq!(del_def["default_ranking"]["name"], "Plasticity Tab");
-        assert_eq!(del_def["default_ranking"]["query_ids"], json!([q_plasticity]));
+        assert_eq!(
+            del_def["default_ranking"]["query_ids"],
+            json!([q_plasticity])
+        );
         assert_eq!(del_def["rankings"].as_array().unwrap().len(), 0);
 
         // 5. Reset primary ranking via CLI (`rankings reset-default`) & verify new queries auto-include!
@@ -6339,6 +6733,1769 @@ rules = ["Neuroscience Core", "Plasticity Keywords", "Author Watchlist", "Ghost 
             json!([q_author, q_plasticity, q_new])
         );
 
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_headless_agent_refresh_popup_retrieve_formats_and_archive_workflow() {
+        use crate::agent_cli::{EntryListOptions, RefreshCliOptions};
+        use crate::password_popup::PopupOutcome;
+        use axum::{
+            http::HeaderMap,
+            routing::{get, post},
+            Json,
+        };
+
+        let jev_calls = Arc::new(Mutex::new(0usize));
+        let seen_auth_headers = Arc::new(Mutex::new(Vec::<String>::new()));
+
+        let rss_feed_xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0">
+  <channel>
+    <title>Nature Cortical Computation</title>
+    <description>Neuroscience research</description>
+    <item>
+      <guid>doi:10.1000/ncc.2026.101</guid>
+      <title>Dendritic Plateau Potentials Gate Cortical Synaptic Plasticity</title>
+      <link>https://example.org/ncc/101</link>
+      <author>Jane M. Doe, Mario Rossi</author>
+      <pubDate>Thu, 03 Dec 2026 09:00:00 GMT</pubDate>
+      <description>Cortical pyramidal neurons integrate thousands of excitatory inputs across basal and apical dendrites. Here we show that dendritic plateau potentials gate rapid synaptic plasticity during single-trial learning in behaving rodents, establishing a circuit mechanism for credit assignment across cortical layers.</description>
+    </item>
+    <item>
+      <guid>doi:10.1000/ncc.2026.102</guid>
+      <title>Recurrent Attractor Dynamics in Prefrontal Working Memory</title>
+      <link>https://example.org/ncc/102</link>
+      <author>Claire Martin, Alan Turing</author>
+      <pubDate>Thu, 03 Dec 2026 08:30:00 GMT</pubDate>
+      <description>Working memory relies on persistent and dynamic population activity across prefrontal circuits. Using large-scale electrophysiological recordings and recurrent neural network modeling, we demonstrate low-dimensional attractor manifolds that resist distractors over multi-second delays.</description>
+    </item>
+    <item>
+      <guid>doi:10.1000/ncc.2026.103</guid>
+      <title>Hepatic Lipid Metabolism Under Caloric Restriction</title>
+      <link>https://example.org/ncc/103</link>
+      <author>Sofia Müller, Otto Schmidt</author>
+      <pubDate>Thu, 03 Dec 2026 08:00:00 GMT</pubDate>
+      <description>Hepatic lipid droplets remodel extensively during prolonged fasting in mammals. Quantitative lipidomics and transcriptomic profiling reveal peroxisomal beta-oxidation enzymes that regulate systemic ketogenesis without central nervous system involvement in isolated hepatocyte cultures.</description>
+    </item>
+    <item>
+      <guid>doi:10.1000/ncc.2026.104</guid>
+      <title>Resting-State Whole-Brain fMRI Connectivity in Healthy Adults</title>
+      <link>https://example.org/ncc/104</link>
+      <author>Bob Jones</author>
+      <pubDate>Thu, 03 Dec 2026 07:30:00 GMT</pubDate>
+      <description>We analyzed resting-state BOLD functional MRI scans from four hundred healthy human volunteers to characterize macroscale default-mode network parcellations across cortical and subcortical regions using standard seed-based correlation matrices and group independent component analysis.</description>
+    </item>
+  </channel>
+</rss>"#;
+
+        let jev_calls_srv = Arc::clone(&jev_calls);
+        let auth_srv = Arc::clone(&seen_auth_headers);
+        let mock_app = Router::new()
+            .route(
+                "/ncc.rss",
+                get(move || async move {
+                    (
+                        [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+                        rss_feed_xml,
+                    )
+                }),
+            )
+            .route(
+                "/jev/decisions",
+                post(move |headers: HeaderMap, Json(body): Json<Value>| {
+                    let calls = Arc::clone(&jev_calls_srv);
+                    let auths = Arc::clone(&auth_srv);
+                    async move {
+                        *calls.lock().unwrap() += 1;
+                        if let Some(hv) = headers.get(header::AUTHORIZATION) {
+                            if let Ok(s) = hv.to_str() {
+                                auths.lock().unwrap().push(s.to_string());
+                            }
+                        }
+                        let ctx = body["context"].as_str().unwrap_or("");
+                        let mut answers = serde_json::Map::new();
+                        if let Some(qs) = body["questions"].as_object() {
+                            for (k, qspec) in qs {
+                                let instr = qspec["instructions"].as_str().unwrap_or("");
+                                let p = if instr.contains("fMRI") {
+                                    if ctx.contains("functional MRI") || ctx.contains("fMRI") {
+                                        0.96
+                                    } else {
+                                        0.02
+                                    }
+                                } else if ctx.contains("Dendritic") {
+                                    0.98
+                                } else if ctx.contains("Prefrontal") {
+                                    0.90
+                                } else if ctx.contains("fMRI") {
+                                    0.60
+                                } else {
+                                    0.05
+                                };
+                                answers.insert(
+                                    k.clone(),
+                                    json!({ "type": "noul", "noul": p, "confidence": 0.95 }),
+                                );
+                            }
+                        }
+                        Json(json!({ "model": "typesafe/jev-1.14", "answers": answers }))
+                    }
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let base_path = create_temp_dir("headless_agent_e2e");
+        let data_dir = base_path.join("workspace");
+        let mut setup_state = AppState::new(Some(data_dir.clone()), false).unwrap();
+        setup_state.enricher_endpoints = EnricherEndpoints {
+            arxiv_api_url: format!("http://{}/unused/arxiv", addr),
+            crossref_api_url: format!("http://{}/unused/crossref", addr),
+            openalex_api_url: format!("http://{}/unused/openalex", addr),
+            pubmed_api_url: format!("http://{}/unused/pubmed", addr),
+            europepmc_api_url: format!("http://{}/unused/epmc", addr),
+            semanticscholar_api_url: format!("http://{}/unused/s2", addr),
+            allow_local_or_example_urls: true,
+        };
+
+        // Save OpenRouter API key encrypted with passphrase containing spaces, then lock!
+        dispatch_api_request(
+            &setup_state,
+            "POST",
+            "/api/auth/setup",
+            Some(json!({
+                "provider_id": "openrouter",
+                "provider_api_url": format!("http://{}/jev/decisions", addr),
+                "jev_model": "typesafe/jev-1.14",
+                "api_key": "sk-or-v1-headless-secret-7777",
+                "password": "correct horse battery"
+            })),
+        )
+        .await
+        .unwrap();
+        setup_state.crypto.lock();
+        assert!(!setup_state.crypto.is_unlocked());
+
+        let feed = setup_state
+            .db
+            .create_feed(
+                "Nature Cortical Computation",
+                &format!("http://{}/ncc.rss", addr),
+                "Neuroscience",
+                true,
+            )
+            .unwrap();
+        let fid = feed["id"].as_i64().unwrap();
+
+        let q_neuro = setup_state
+            .db
+            .create_query(
+                "Systems & Circuit Neuroscience",
+                "noul",
+                "Is this paper about circuit or computational neuroscience?",
+                &json!({"true": "Circuit/computational neuro", "false": "Other"}),
+                2.0,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let _q_fmri_pen = setup_state
+            .db
+            .create_query(
+                "fMRI Penalty",
+                "noul",
+                "Does this paper primarily rely on fMRI?",
+                &json!({"true": "Uses fMRI", "false": "No fMRI"}),
+                -1.5,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let q_collab = setup_state
+            .db
+            .create_query(
+                "Collaborator Watchlist",
+                "text_author",
+                "Jane Doe OR Sofia Muller",
+                &json!({}),
+                2.5,
+                true,
+            )
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        setup_state
+            .db
+            .create_ranking("Collaborators Only", &[q_collab])
+            .unwrap();
+        drop(setup_state);
+
+        // Create fresh headless AgentAPI (simulating CLI invocation when desktop app is CLOSED)
+        let mut agent = AgentAPI::new(Some(data_dir.clone()), false).unwrap();
+        agent.state.enricher_endpoints.allow_local_or_example_urls = true;
+        assert!(!agent.state.crypto.is_unlocked());
+
+        // 1. Invalid ranking name fails BEFORE invoking password popup!
+        let popup_calls_bad_rk = Arc::new(AtomicUsize::new(0));
+        let pc_clone = Arc::clone(&popup_calls_bad_rk);
+        let bad_rk_err = agent
+            .refresh_and_rank(
+                &RefreshCliOptions {
+                    list_options: EntryListOptions {
+                        ranking: Some("Nonexistent Tab".to_string()),
+                        ..Default::default()
+                    },
+                    ..Default::default()
+                },
+                Some(&move |_att, _title, _prompt| {
+                    pc_clone.fetch_add(1, Ordering::SeqCst);
+                    PopupOutcome::Submitted("correct horse battery".to_string())
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_rk_err.contains("Available rankings:"));
+        assert_eq!(popup_calls_bad_rk.load(Ordering::SeqCst), 0);
+
+        // 2. User cancels password popup -> immediate clean cancellation, 0 feeds/Jev calls
+        let cancel_calls = Arc::new(AtomicUsize::new(0));
+        let cc_clone = Arc::clone(&cancel_calls);
+        let cancel_err = agent
+            .refresh_and_rank(
+                &RefreshCliOptions::default(),
+                Some(&move |_att, _title, _prompt| {
+                    cc_clone.fetch_add(1, Ordering::SeqCst);
+                    PopupOutcome::Cancelled
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(cancel_err.contains("cancelled by user"));
+        assert_eq!(cancel_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(*jev_calls.lock().unwrap(), 0);
+        assert_eq!(agent.db.get_counts().unwrap()["active_entries"], 0);
+
+        // 3. Three invalid attempts (empty, wrong1, wrong2) -> fails cleanly after 3 attempts
+        let fail3_calls = Arc::new(AtomicUsize::new(0));
+        let f3_clone = Arc::clone(&fail3_calls);
+        let fail3_err = agent
+            .refresh_and_rank(
+                &RefreshCliOptions::default(),
+                Some(&move |att, _title, prompt| {
+                    f3_clone.fetch_add(1, Ordering::SeqCst);
+                    match att {
+                        1 => PopupOutcome::Submitted(String::new()),
+                        2 => {
+                            assert!(prompt.contains("Password cannot be empty"));
+                            PopupOutcome::Submitted("wrong-pass-1".to_string())
+                        }
+                        _ => {
+                            assert!(prompt.contains("Incorrect password"));
+                            PopupOutcome::Submitted("wrong-pass-2".to_string())
+                        }
+                    }
+                }),
+            )
+            .await
+            .unwrap_err();
+        assert!(fail3_err.contains("Incorrect password (failed after 3 attempts)"));
+        assert_eq!(fail3_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(*jev_calls.lock().unwrap(), 0);
+
+        // 4. `--no-popup` fails immediately without prompting
+        let no_popup_err = agent
+            .refresh_and_rank(
+                &RefreshCliOptions {
+                    no_popup: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+        assert!(no_popup_err.contains("--no-popup"));
+
+        // 5. Typo on attempt 1 -> right passphrase on attempt 2 -> unlocks, refreshes, ranks, re-locks, and returns FULL list!
+        let ok_calls = Arc::new(AtomicUsize::new(0));
+        let ok_clone = Arc::clone(&ok_calls);
+        let refreshed_bundle = agent
+            .refresh_and_rank(
+                &RefreshCliOptions::default(),
+                Some(&move |att, _title, _prompt| {
+                    ok_clone.fetch_add(1, Ordering::SeqCst);
+                    if att == 1 {
+                        PopupOutcome::Submitted("typo".to_string())
+                    } else {
+                        PopupOutcome::Submitted("correct horse battery".to_string())
+                    }
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(ok_calls.load(Ordering::SeqCst), 2);
+        // Crypto must be re-locked immediately after headless refresh completes!
+        assert!(!agent.state.crypto.is_unlocked());
+        assert_eq!(*jev_calls.lock().unwrap(), 4);
+        assert!(seen_auth_headers
+            .lock()
+            .unwrap()
+            .iter()
+            .all(|h| h == "Bearer sk-or-v1-headless-secret-7777"));
+
+        assert_eq!(refreshed_bundle["refresh"]["newly_inserted"], 4);
+        assert_eq!(refreshed_bundle["refresh"]["entries_evaluated"], 4);
+        assert_eq!(refreshed_bundle["total_matching"], 4);
+        assert_eq!(refreshed_bundle["returned_count"], 4);
+        let ref_entries = refreshed_bundle["entries"].as_array().unwrap();
+        assert_eq!(ref_entries.len(), 4);
+        // #1 must be Dendritic Plateau Potentials (Jane M. Doe + neuro 0.98)
+        assert_eq!(ref_entries[0]["rank"], 1);
+        assert!(ref_entries[0]["title"]
+            .as_str()
+            .unwrap()
+            .contains("Dendritic Plateau"));
+        assert!(ref_entries[0]["summary"]
+            .as_str()
+            .unwrap()
+            .contains("credit assignment across cortical layers"));
+        // Compact agent JSON omits redundant `query_snapshot` and `all_query_scores`
+        assert!(ref_entries[0]["query_scores"][0]
+            .get("query_snapshot")
+            .is_none());
+        assert!(ref_entries[0].get("all_query_scores").is_none());
+
+        let id_dendritic = ref_entries[0]["id"].as_i64().unwrap();
+        let uid_dendritic = ref_entries[0]["entry_uid"].as_str().unwrap().to_string();
+        let id_attractor = ref_entries
+            .iter()
+            .find(|e| e["title"].as_str().unwrap().contains("Attractor"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+        let id_hepatic = ref_entries
+            .iter()
+            .find(|e| e["title"].as_str().unwrap().contains("Hepatic"))
+            .unwrap()["id"]
+            .as_i64()
+            .unwrap();
+
+        // 6. Opening UI afterwards (`AppState::new` + `GET /api/entries?status=active`) sees the exact updated ranked list!
+        let ui_state = AppState::new(Some(data_dir.clone()), false).unwrap();
+        let ui_res = dispatch_api_request(&ui_state, "GET", "/api/entries?status=active", None)
+            .await
+            .unwrap();
+        assert_eq!(ui_res["entries"].as_array().unwrap().len(), 4);
+        assert_eq!(ui_res["entries"][0]["id"], id_dendritic);
+
+        // 7. CLI `entries list` formats: Markdown, JSON (custom ranking), JSONL, full-json, and --output file
+        let md_cli =
+            CliArgs::try_parse_from(["rss-dr4s", "entries", "list", "--format", "markdown"])
+                .unwrap();
+        let md_out = execute_cli_resource(md_cli.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap();
+        let md_text = md_out["__raw_stdout__"].as_str().unwrap();
+        assert!(md_text.contains("# Ranked Papers — Default Ranking (4 of 4 active"));
+        assert!(md_text.contains(&format!(
+            "## #1 · [ID: {id_dendritic} | UID: {uid_dendritic}]"
+        )));
+        assert!(md_text.contains("Available Rankings:"));
+        assert!(md_text.contains("credit assignment across cortical layers"));
+
+        // Custom ranking tab ("Collaborators Only") elevates Sofia Müller's Hepatic paper to top 2 (tied +2.5 with Jane Doe) with 0 new Jev calls!
+        let collab_cli = CliArgs::try_parse_from([
+            "rss-dr4s",
+            "entries",
+            "list",
+            "--ranking",
+            "Collaborators Only",
+            "--min-score",
+            "1.0",
+        ])
+        .unwrap();
+        let collab_out = execute_cli_resource(collab_cli.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap();
+        assert_eq!(collab_out["ranking"]["name"], "Collaborators Only");
+        assert_eq!(collab_out["returned_count"], 2);
+        let collab_ids: Vec<i64> = collab_out["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_i64().unwrap())
+            .collect();
+        assert!(collab_ids.contains(&id_dendritic));
+        assert!(collab_ids.contains(&id_hepatic));
+        assert!(!collab_ids.contains(&id_attractor));
+        assert_eq!(*jev_calls.lock().unwrap(), 4);
+
+        // JSONL format
+        let jsonl_cli =
+            CliArgs::try_parse_from(["rss-dr4s", "entries", "list", "--format", "jsonl"]).unwrap();
+        let jsonl_out = execute_cli_resource(jsonl_cli.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap();
+        let jsonl_lines: Vec<&str> = jsonl_out["__raw_stdout__"]
+            .as_str()
+            .unwrap()
+            .lines()
+            .collect();
+        assert_eq!(jsonl_lines.len(), 5);
+        let meta_line: Value = serde_json::from_str(jsonl_lines[0]).unwrap();
+        assert_eq!(meta_line["type"], "meta");
+
+        // File output (`--output`)
+        let digest_file = base_path.join("agent_digest.md");
+        let file_cli = CliArgs::try_parse_from([
+            "rss-dr4s",
+            "entries",
+            "list",
+            "--format",
+            "markdown",
+            "--output",
+            digest_file.to_str().unwrap(),
+        ])
+        .unwrap();
+        let file_out = execute_cli_resource(file_cli.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap();
+        assert_eq!(file_out["written"], true);
+        assert!(std::fs::read_to_string(&digest_file)
+            .unwrap()
+            .contains("Dendritic Plateau Potentials"));
+
+        // `entries get` by numeric ID + 8-char UID prefix
+        let short_uid = &uid_dendritic[..8];
+        let get_cli = CliArgs::try_parse_from([
+            "rss-dr4s",
+            "entries",
+            "get",
+            "--ids",
+            short_uid,
+            &id_attractor.to_string(),
+        ])
+        .unwrap();
+        let get_out = execute_cli_resource(get_cli.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap();
+        assert_eq!(get_out["returned_count"], 2);
+
+        // 8. Edge cases on `entries archive` & `entries unarchive`
+        // (a) No flags -> error
+        let empty_arch = CliArgs::try_parse_from(["rss-dr4s", "entries", "archive"]).unwrap();
+        assert!(
+            execute_cli_resource(empty_arch.resource.unwrap(), Some(data_dir.clone()))
+                .await
+                .is_err()
+        );
+
+        // (b) Combining --ids and --all -> error
+        let conflict_arch =
+            CliArgs::try_parse_from(["rss-dr4s", "entries", "archive", "--ids", "1", "--all"])
+                .unwrap();
+        assert!(
+            execute_cli_resource(conflict_arch.resource.unwrap(), Some(data_dir.clone()))
+                .await
+                .is_err()
+        );
+
+        // (c) Unknown --except ID aborts BEFORE archiving anything!
+        let bad_except = CliArgs::try_parse_from([
+            "rss-dr4s", "entries", "archive", "--all", "--except", "999999",
+        ])
+        .unwrap();
+        let bad_except_err =
+            execute_cli_resource(bad_except.resource.unwrap(), Some(data_dir.clone()))
+                .await
+                .unwrap_err();
+        assert!(bad_except_err.contains("Refusing to bulk-archive"));
+        assert_eq!(ui_state.db.get_counts().unwrap()["active_entries"], 4);
+
+        // (d) Ambiguous 6-char hex UID prefix rejected safely; 8-char unambiguous prefix succeeds!
+        // Disable text queries temporarily so an unscored entry stays `is_scored == false` for threshold test too
+        ui_state
+            .db
+            .update_query(q_collab, None, None, None, None, None, Some(false))
+            .unwrap();
+        // Insert two entries with colliding 6-char prefix `deadbe...` (note: delete text score so we also test unscored protection)
+        let colliding = ui_state
+            .db
+            .insert_new_entries(&[
+                json!({
+                    "entry_uid": "deadbe11000000000000000000000001",
+                    "feed_id": fid,
+                    "journal_title": "Test",
+                    "title": "Colliding Prefix One",
+                    "authors": "X. One",
+                    "published_at": "2026-12-03",
+                    "summary": "Unscored test paper one."
+                }),
+                json!({
+                    "entry_uid": "deadbe22000000000000000000000002",
+                    "feed_id": fid,
+                    "journal_title": "Test",
+                    "title": "Colliding Prefix Two",
+                    "authors": "Y. Two",
+                    "published_at": "2026-12-03",
+                    "summary": "Unscored test paper two."
+                }),
+            ])
+            .unwrap();
+        let col1_id = colliding[0]["id"].as_i64().unwrap();
+        let col2_id = colliding[1]["id"].as_i64().unwrap();
+
+        let ambig_cli =
+            CliArgs::try_parse_from(["rss-dr4s", "entries", "archive", "--ids", "deadbe"]).unwrap();
+        let ambig_err = execute_cli_resource(ambig_cli.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap_err();
+        assert!(ambig_err.contains("Ambiguous entry UID prefix"));
+
+        // Archive `deadbe11` by 8-char prefix -> succeeds and archives ONLY col1_id!
+        let unambig_cli =
+            CliArgs::try_parse_from(["rss-dr4s", "entries", "archive", "--ids", "deadbe11"])
+                .unwrap();
+        let unambig_res =
+            execute_cli_resource(unambig_cli.resource.unwrap(), Some(data_dir.clone()))
+                .await
+                .unwrap();
+        assert_eq!(unambig_res["archived_count"], 1);
+        assert_eq!(unambig_res["archived_ids"], json!([col1_id]));
+
+        // Make `col2_id` completely unscored under a Decision-only ranking (`[q_neuro]`) and verify `--below-score` NEVER archives unscored entries!
+        ui_state
+            .db
+            .create_ranking("Neuro Decision Only", &[q_neuro])
+            .unwrap();
+        let dry_thresh = CliArgs::try_parse_from([
+            "rss-dr4s",
+            "entries",
+            "archive",
+            "--below-score",
+            "1.5",
+            "--ranking",
+            "Neuro Decision Only",
+            "--dry-run",
+        ])
+        .unwrap();
+        let dry_res = execute_cli_resource(dry_thresh.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap();
+        let would_ids: Vec<i64> = dry_res["would_archive_ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x.as_i64().unwrap())
+            .collect();
+        // `col2_id` is unscored in "Neuro Decision Only", so it must NOT be archived by `--below-score`!
+        assert!(!would_ids.contains(&col2_id));
+        assert!(would_ids.contains(&id_hepatic));
+
+        // (e) Archive everything EXCEPT the two cortical neuroscience papers (`id_dendritic` by UID, `id_attractor` by `#id`)!
+        let keep_two = CliArgs::try_parse_from([
+            "rss-dr4s",
+            "archive",
+            "--all",
+            "--except",
+            &uid_dendritic,
+            &format!("#{id_attractor}"),
+        ])
+        .unwrap();
+        let keep_res = execute_cli_resource(keep_two.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap();
+        assert_eq!(keep_res["archived_count"], 3);
+        assert_eq!(keep_res["kept_active_count"], 2);
+
+        // Verify UI `/api/entries?status=active` now has ONLY those 2 keepers!
+        let ui_after_triage =
+            dispatch_api_request(&ui_state, "GET", "/api/entries?status=active", None)
+                .await
+                .unwrap();
+        let remaining_ids: Vec<i64> = ui_after_triage["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(remaining_ids, vec![id_dendritic, id_attractor]);
+
+        // (f) Unarchive `id_hepatic` via CLI `entries unarchive` AND test `/api/agent/entries/*` HTTP endpoints!
+        let unarch_cli = CliArgs::try_parse_from([
+            "rss-dr4s",
+            "entries",
+            "unarchive",
+            "--ids",
+            &id_hepatic.to_string(),
+        ])
+        .unwrap();
+        let unarch_res = execute_cli_resource(unarch_cli.resource.unwrap(), Some(data_dir.clone()))
+            .await
+            .unwrap();
+        assert_eq!(unarch_res["unarchived_count"], 1);
+        assert_eq!(unarch_res["counts"]["active_entries"], 3);
+
+        let http_agent_list = dispatch_api_request(
+            &ui_state,
+            "GET",
+            "/api/agent/entries?status=active&format=markdown",
+            None,
+        )
+        .await
+        .unwrap();
+        assert_eq!(http_agent_list["returned_count"], 3);
+        assert!(http_agent_list["markdown"]
+            .as_str()
+            .unwrap()
+            .contains("Hepatic Lipid Metabolism"));
+
+        let http_agent_arch = dispatch_api_request(
+            &ui_state,
+            "POST",
+            "/api/agent/entries/archive",
+            Some(json!({ "ids": [id_hepatic] })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(http_agent_arch["archived_count"], 1);
+
+        let http_agent_unarch = dispatch_api_request(
+            &ui_state,
+            "POST",
+            "/api/agent/entries/unarchive",
+            Some(json!({ "ids": [id_hepatic] })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(http_agent_unarch["unarchived_count"], 1);
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_skips_password_popup_when_only_text_queries_or_skip_scoring_or_stdin() {
+        use crate::agent_cli::RefreshCliOptions;
+        use axum::routing::{get, post};
+        use axum::Json;
+
+        let mock_app = Router::new()
+            .route(
+                "/feed.rss",
+                get(|| async {
+                    (
+                        [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+                        SAMPLE_RSS_XML,
+                    )
+                }),
+            )
+            .route(
+                "/jev/decisions",
+                post(|Json(body): Json<Value>| async move {
+                    let mut answers = serde_json::Map::new();
+                    if let Some(qs) = body["questions"].as_object() {
+                        for k in qs.keys() {
+                            answers.insert(
+                                k.clone(),
+                                json!({ "type": "noul", "noul": 0.85, "confidence": 0.90 }),
+                            );
+                        }
+                    }
+                    Json(json!({ "model": "typesafe/jev-1.14", "answers": answers }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, mock_app).await;
+        });
+
+        let base_path = create_temp_dir("text_only_no_popup");
+        let data_dir = base_path.join("data");
+        let mut agent = AgentAPI::new(Some(data_dir.clone()), false).unwrap();
+        agent.state.enricher_endpoints = EnricherEndpoints {
+            arxiv_api_url: format!("http://{}/unused/arxiv", addr),
+            crossref_api_url: format!("http://{}/unused/crossref", addr),
+            openalex_api_url: format!("http://{}/unused/openalex", addr),
+            pubmed_api_url: format!("http://{}/unused/pubmed", addr),
+            europepmc_api_url: format!("http://{}/unused/epmc", addr),
+            semanticscholar_api_url: format!("http://{}/unused/s2", addr),
+            allow_local_or_example_urls: false,
+        };
+
+        agent
+            .db
+            .create_feed(
+                "Quantum Bio",
+                &format!("http://{}/feed.rss", addr),
+                "Biology",
+                true,
+            )
+            .unwrap();
+        agent
+            .db
+            .create_query(
+                "Quantum Keyword",
+                "text_title_abstract",
+                "quantum",
+                &json!({}),
+                2.0,
+                true,
+            )
+            .unwrap();
+
+        // 1. Only local text queries enabled and NO secrets.enc saved -> MUST NOT invoke popup!
+        let res_text_only = agent
+            .refresh_and_rank(
+                &RefreshCliOptions::default(),
+                Some(&|_att, _title, _prompt| {
+                    panic!("Password popup must NOT be called when only text queries are enabled!");
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_text_only["refresh"]["newly_inserted"], 2);
+        assert_eq!(res_text_only["returned_count"], 2);
+        assert_eq!(res_text_only["entries"][0]["weighted_score"], 2.0);
+
+        // 2. Add a Decision query + encrypted key (locked), then test `--skip-scoring` -> 0 popup calls!
+        let mut updates = HashMap::new();
+        updates.insert("ai_provider".to_string(), "openrouter".to_string());
+        updates.insert(
+            "provider_api_url".to_string(),
+            format!("http://{}/jev/decisions", addr),
+        );
+        agent.db.update_settings(&updates).unwrap();
+        agent
+            .state
+            .crypto
+            .save_api_key_for_provider(Some("openrouter"), "sk-test-key-1234", "stdin-pass")
+            .unwrap();
+        agent.state.crypto.lock();
+        agent
+            .db
+            .create_query(
+                "Original Study",
+                "noul",
+                "Is this original research?",
+                &json!({}),
+                1.0,
+                true,
+            )
+            .unwrap();
+
+        let res_skip = agent
+            .refresh_and_rank(
+                &RefreshCliOptions {
+                    skip_scoring: true,
+                    ..Default::default()
+                },
+                Some(&|_att, _title, _prompt| {
+                    panic!("Password popup must NOT be called when --skip-scoring is set!");
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_skip["returned_count"], 2);
+
+        // 3. Score unscored active papers (`score_only: true`) using `password_stdin` -> 0 popup calls, scores both papers!
+        let res_stdin = agent
+            .refresh_and_rank(
+                &RefreshCliOptions {
+                    score_only: true,
+                    password_stdin: Some("stdin-pass\r\n".to_string()),
+                    ..Default::default()
+                },
+                Some(&|_att, _title, _prompt| {
+                    panic!("Password popup must NOT be called when --password-stdin is provided!");
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_stdin["refresh"]["feeds_fetched"], 0);
+        assert_eq!(res_stdin["refresh"]["entries_evaluated"], 2);
+        assert!(!agent.state.crypto.is_unlocked());
+
+        // 4. Re-running `score_only: true` when ALL active papers are ALREADY scored -> 0 popup calls!
+        let res_already_scored = agent
+            .refresh_and_rank(
+                &RefreshCliOptions {
+                    score_only: true,
+                    ..Default::default()
+                },
+                Some(&|_att, _title, _prompt| {
+                    panic!(
+                        "Password popup must NOT be called when 0 entries need Decision scoring!"
+                    );
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(res_already_scored["refresh"]["entries_evaluated"], 0);
+        assert_eq!(res_already_scored["returned_count"], 2);
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_open_desktop_app_delegation_live_ui_sync_locked_fallback_and_busy_guard() {
+        use crate::agent_cli::RefreshCliOptions;
+        use crate::password_popup::PopupOutcome;
+        use axum::routing::{get, post};
+        use axum::Json;
+
+        let feed_wave = Arc::new(AtomicUsize::new(1));
+        let fw_cl = Arc::clone(&feed_wave);
+        let mock_upstream = Router::new()
+            .route(
+                "/feed.rss",
+                get(move || {
+                    let wave = fw_cl.load(Ordering::SeqCst);
+                    async move {
+                        let xml = if wave == 1 {
+                            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Neuro Feed</title>
+  <item>
+    <guid>doi:10.1000/deleg.001</guid>
+    <title>Wave One Cortical Paper</title>
+    <link>https://example.org/deleg/001</link>
+    <author>Alice Smith</author>
+    <pubDate>Thu, 04 Dec 2026 09:00:00 GMT</pubDate>
+    <description>Detailed cortical circuits and synaptic plasticity experiments across layers in vivo with robust quantitative modeling and electrophysiology.</description>
+  </item>
+</channel></rss>"#
+                        } else {
+                            r#"<?xml version="1.0" encoding="UTF-8"?>
+<rss version="2.0"><channel><title>Neuro Feed</title>
+  <item>
+    <guid>doi:10.1000/deleg.001</guid>
+    <title>Wave One Cortical Paper</title>
+    <link>https://example.org/deleg/001</link>
+    <author>Alice Smith</author>
+    <pubDate>Thu, 04 Dec 2026 09:00:00 GMT</pubDate>
+    <description>Detailed cortical circuits and synaptic plasticity experiments across layers in vivo with robust quantitative modeling and electrophysiology.</description>
+  </item>
+  <item>
+    <guid>doi:10.1000/deleg.002</guid>
+    <title>Wave Two Dendritic Paper</title>
+    <link>https://example.org/deleg/002</link>
+    <author>Bob Jones</author>
+    <pubDate>Thu, 04 Dec 2026 10:00:00 GMT</pubDate>
+    <description>Detailed dendritic plateau potentials and spiking network plasticity mechanisms in behaving animals with theoretical analysis.</description>
+  </item>
+</channel></rss>"#
+                        };
+                        (
+                            [(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")],
+                            xml,
+                        )
+                    }
+                }),
+            )
+            .route(
+                "/jev/decisions",
+                post(|Json(body): Json<Value>| async move {
+                    let mut answers = serde_json::Map::new();
+                    if let Some(qs) = body["questions"].as_object() {
+                        for k in qs.keys() {
+                            answers.insert(
+                                k.clone(),
+                                json!({ "type": "noul", "noul": 0.92, "confidence": 0.95 }),
+                            );
+                        }
+                    }
+                    Json(json!({ "model": "typesafe/jev-1.14", "answers": answers }))
+                }),
+            );
+
+        let up_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let up_addr = up_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(up_listener, mock_upstream).await;
+        });
+
+        let base_path = create_temp_dir("open_app_delegation");
+        let data_dir = base_path.join("shared_data");
+        let mut open_ui_state = AppState::new(Some(data_dir.clone()), false).unwrap();
+        let unused_enricher = EnricherEndpoints {
+            arxiv_api_url: format!("http://{}/unused/arxiv", up_addr),
+            crossref_api_url: format!("http://{}/unused/crossref", up_addr),
+            openalex_api_url: format!("http://{}/unused/openalex", up_addr),
+            pubmed_api_url: format!("http://{}/unused/pubmed", up_addr),
+            europepmc_api_url: format!("http://{}/unused/epmc", up_addr),
+            semanticscholar_api_url: format!("http://{}/unused/s2", up_addr),
+            allow_local_or_example_urls: false,
+        };
+        open_ui_state.enricher_endpoints = unused_enricher.clone();
+
+        let ui_events: Arc<Mutex<Vec<(String, Value)>>> = Arc::new(Mutex::new(Vec::new()));
+        let ui_events_cl = Arc::clone(&ui_events);
+        open_ui_state.set_ui_event_emitter(move |ev, payload| {
+            ui_events_cl.lock().unwrap().push((ev.to_string(), payload));
+        });
+
+        open_ui_state
+            .db
+            .create_feed(
+                "Neuro Feed",
+                &format!("http://{}/feed.rss", up_addr),
+                "Neuroscience",
+                true,
+            )
+            .unwrap();
+        open_ui_state
+            .db
+            .create_query(
+                "Cortical Focus",
+                "noul",
+                "Is this cortical neuroscience?",
+                &json!({}),
+                2.0,
+                true,
+            )
+            .unwrap();
+        let mut settings_upd = HashMap::new();
+        settings_upd.insert("ai_provider".to_string(), "openrouter".to_string());
+        settings_upd.insert(
+            "provider_api_url".to_string(),
+            format!("http://{}/jev/decisions", up_addr),
+        );
+        open_ui_state.db.update_settings(&settings_upd).unwrap();
+        open_ui_state
+            .crypto
+            .save_api_key_for_provider(Some("openrouter"), "sk-deleg-key-9999", "ui-pass")
+            .unwrap();
+        open_ui_state.crypto.lock();
+
+        // Start simulated open desktop HTTP server
+        let app_router = build_axum_router(open_ui_state.clone());
+        let app_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let app_addr = app_listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            let _ = axum::serve(app_listener, app_router).await;
+        });
+
+        let mut agent = AgentAPI::new(Some(data_dir.clone()), false).unwrap();
+        agent.state.enricher_endpoints = unused_enricher.clone();
+        agent.delegate_base_url = Some(format!("http://{}", app_addr));
+
+        // (a) Open desktop app mid-refresh (`active: true`) -> CLI aborts cleanly with 0 popups!
+        {
+            let _guard = open_ui_state.try_begin_refresh().unwrap();
+            open_ui_state.emit_refresh_progress(FeedRefreshProgress {
+                active: true,
+                phase: "fetching_feeds".to_string(),
+                message: "Busy...".to_string(),
+                ..Default::default()
+            });
+            let busy_err = agent
+                .refresh_and_rank(
+                    &RefreshCliOptions::default(),
+                    Some(&|_att, _t, _p| panic!("Must not prompt when open app is busy!")),
+                )
+                .await
+                .unwrap_err();
+            assert!(busy_err.contains("currently in progress in the open desktop application"));
+        }
+
+        // (b) Open desktop app is LOCKED -> falls back to local CLI password popup, unlocks ephemerally,
+        //     leaves open_ui_state locked, and triggers external FS watcher signature change!
+        let mut watcher_last_sig = db_files_signature(&open_ui_state.db.get_db_path());
+        let popup_count = Arc::new(AtomicUsize::new(0));
+        let pc_cl = Arc::clone(&popup_count);
+        let locked_fallback_res = agent
+            .refresh_and_rank(
+                &RefreshCliOptions::default(),
+                Some(&move |_att, _t, _p| {
+                    pc_cl.fetch_add(1, Ordering::SeqCst);
+                    PopupOutcome::Submitted("ui-pass".to_string())
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(popup_count.load(Ordering::SeqCst), 1);
+        assert_eq!(locked_fallback_res["refresh"]["newly_inserted"], 1);
+        assert_eq!(locked_fallback_res["refresh"]["entries_evaluated"], 1);
+        assert!(!agent.state.crypto.is_unlocked());
+        assert!(!open_ui_state.crypto.is_unlocked());
+        let new_sig = db_files_signature(&open_ui_state.db.get_db_path());
+        assert!(open_ui_state.should_emit_external_fs_update(new_sig, &mut watcher_last_sig));
+
+        // (c) Open desktop app is UNLOCKED -> delegates over HTTP with ZERO password popups AND emits `db-updated` to UI!
+        open_ui_state.crypto.unlock_api_key("ui-pass").unwrap();
+        feed_wave.store(2, Ordering::SeqCst);
+        ui_events.lock().unwrap().clear();
+
+        let delegated_res = agent
+            .refresh_and_rank(
+                &RefreshCliOptions::default(),
+                Some(&|_att, _t, _p| {
+                    panic!(
+                        "Must NOT prompt for password when open desktop app is already unlocked!"
+                    );
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(delegated_res["refresh"]["newly_inserted"], 1);
+        assert_eq!(delegated_res["refresh"]["entries_evaluated"], 1);
+        assert_eq!(delegated_res["returned_count"], 2);
+        let saw_db_updated = ui_events
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|(ev, payload)| ev == "db-updated" && payload["source"] == "http");
+        assert!(
+            saw_db_updated,
+            "Delegated POST /api/feeds/refresh MUST emit db-updated so the open desktop UI live-syncs!"
+        );
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[tokio::test]
+    async fn test_entry_identifier_disambiguation_leading_zeros_and_refresh_edge_guards() {
+        use crate::agent_cli::RefreshCliOptions;
+
+        let base_path = create_temp_dir("id_disambig_and_guards");
+        let data_dir = base_path.join("data");
+        let agent = AgentAPI::new(Some(data_dir.clone()), false).unwrap();
+
+        // Verify idempotent workspace provisioning: mtime of AGENTS.md does not change on second init,
+        // while a deleted skill file is restored automatically!
+        let agents_md_path = data_dir.join("AGENTS.md");
+        let archive_skill_path = data_dir.join(".agents/skills/archive-items/SKILL.md");
+        assert!(agents_md_path.exists());
+        assert!(archive_skill_path.exists());
+        std::thread::sleep(Duration::from_millis(20));
+        let mtime_before = std::fs::metadata(&agents_md_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        std::fs::remove_file(&archive_skill_path).unwrap();
+        let _reopened = WorkspaceManager::new_for_dir(&data_dir);
+        let mtime_after = std::fs::metadata(&agents_md_path)
+            .unwrap()
+            .modified()
+            .unwrap();
+        assert_eq!(
+            mtime_before, mtime_after,
+            "Unchanged AGENTS.md must not be rewritten on every CLI startup"
+        );
+        assert!(
+            archive_skill_path.exists(),
+            "Missing skill file must be restored automatically on startup"
+        );
+
+        // Refresh edge guard 1: 0 enabled feeds and 0 unscored active entries -> error BEFORE password popup
+        agent
+            .db
+            .create_query("Rule", "noul", "Is this relevant?", &json!({}), 1.0, true)
+            .unwrap();
+        agent
+            .state
+            .crypto
+            .save_api_key("sk-guard-key-1234", "guard-pass")
+            .unwrap();
+        agent.state.crypto.lock();
+
+        let no_feeds_err = agent
+            .refresh_and_rank(
+                &RefreshCliOptions::default(),
+                Some(&|_att, _t, _p| panic!("Must not prompt when 0 enabled feeds exist!")),
+            )
+            .await
+            .unwrap_err();
+        assert!(no_feeds_err.contains("No enabled RSS feeds"));
+
+        // Refresh edge guard 2: Non-existent `--feed-id 9999` -> error BEFORE password popup
+        let feed = agent
+            .db
+            .create_feed("Test Journal", "https://example.org/rss", "General", true)
+            .unwrap();
+        let fid = feed["id"].as_i64().unwrap();
+        let bad_fid_err = agent
+            .refresh_and_rank(
+                &RefreshCliOptions {
+                    feed_id: Some(9999),
+                    ..Default::default()
+                },
+                Some(&|_att, _t, _p| panic!("Must not prompt when --feed-id does not exist!")),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad_fid_err.contains("Feed ID 9999 not found"));
+
+        // Insert entries testing tricky numeric vs hex UID collisions
+        let inserted = agent
+            .db
+            .insert_new_entries(&[
+                json!({
+                    "entry_uid": "aaaa0000000000000000000000000001",
+                    "feed_id": fid,
+                    "journal_title": "J1",
+                    "title": "Paper ID One",
+                    "authors": "A. First",
+                    "published_at": "2026-12-01",
+                    "summary": "First paper."
+                }),
+                json!({
+                    "entry_uid": "000001abcdef00000000000000000002",
+                    "feed_id": fid,
+                    "journal_title": "J1",
+                    "title": "Paper With Leading-Zero Hex Prefix 000001",
+                    "authors": "B. Second",
+                    "published_at": "2026-12-02",
+                    "summary": "Second paper whose hex UID starts with 000001."
+                }),
+                json!({
+                    "entry_uid": "123456abcdef00000000000000000003",
+                    "feed_id": fid,
+                    "journal_title": "J1",
+                    "title": "Paper With All-Digit Hex Prefix 123456",
+                    "authors": "C. Third",
+                    "published_at": "2026-12-03",
+                    "summary": "Third paper whose hex UID starts with 123456."
+                }),
+            ])
+            .unwrap();
+        let id1 = inserted[0]["id"].as_i64().unwrap();
+        let id2 = inserted[1]["id"].as_i64().unwrap();
+        let id3 = inserted[2]["id"].as_i64().unwrap();
+        assert_eq!(id1, 1);
+
+        // 1. Leading-zero hex prefix "000001" MUST resolve to id2 (entry_uid = "000001..."), NOT integer id=1!
+        let sel_leading_zero = agent
+            .db
+            .resolve_entry_identifiers(&["000001".to_string()], None)
+            .unwrap();
+        assert_eq!(sel_leading_zero.matched_ids, vec![id2]);
+
+        // 2. Explicit `id:123456` or `#123456` MUST NOT fall through to hex prefix "123456..." (id3)!
+        let sel_explicit_id = agent
+            .db
+            .resolve_entry_identifiers(&["id:123456".to_string(), "#123456".to_string()], None)
+            .unwrap();
+        assert!(sel_explicit_id.matched_ids.is_empty());
+        assert_eq!(sel_explicit_id.not_found.len(), 2);
+
+        // 3. Insert an entry with explicit integer id = 123456 to create a true cross-kind collision with id3 ("123456abcdef...")!
+        {
+            let conn = agent.db.connect().unwrap();
+            conn.execute(
+                "INSERT INTO entries (id, entry_uid, feed_id, journal_title, title, link, authors, published_at, summary, status, created_at) VALUES (123456, 'ffff0000000000000000000000123456', ?1, 'J1', 'Paper Numeric 123456', '', 'D. Fourth', '2026-12-04', 'Summary', 'active', '2026-12-04T00:00:00+00:00')",
+                &[crate::sqlite_conn::SqlParam::Int(fid)],
+            )
+            .unwrap();
+        }
+        // Unprefixed "123456" now collides between id=123456 and uid="123456abcdef..." -> must error with disambiguation hint!
+        let col_err = agent
+            .db
+            .resolve_entry_identifiers(&["123456".to_string()], None)
+            .unwrap_err();
+        assert!(col_err.contains("Disambiguate with 'id:123456' or 'uid:123456'"));
+
+        // Explicit `id:123456` resolves strictly to 123456; explicit `uid:123456` resolves strictly to id3!
+        assert_eq!(
+            agent
+                .db
+                .resolve_entry_identifiers(&["id:123456".to_string()], None)
+                .unwrap()
+                .matched_ids,
+            vec![123456]
+        );
+        assert_eq!(
+            agent
+                .db
+                .resolve_entry_identifiers(&["uid:123456".to_string()], None)
+                .unwrap()
+                .matched_ids,
+            vec![id3]
+        );
+
+        // 4. Archive `id2` via HTTP singular `{"id": id2}`, then `entries get` with `[id2, 888888]` in Markdown & JSONL
+        let arch_http = dispatch_api_request(
+            &agent.state,
+            "POST",
+            "/api/agent/entries/archive",
+            Some(json!({ "id": id2 })),
+        )
+        .await
+        .unwrap();
+        assert_eq!(arch_http["archived_ids"], json!([id2]));
+
+        let get_md_http = dispatch_api_request(
+            &agent.state,
+            "GET",
+            &format!("/api/agent/entries?ids={id2},888888&format=markdown"),
+            None,
+        )
+        .await
+        .unwrap();
+        let md_str = get_md_http["markdown"].as_str().unwrap();
+        assert!(md_str.contains("[ARCHIVED]"));
+        assert!(md_str.contains("Not Found Warning:") && md_str.contains("`888888`"));
+
+        let get_jsonl_http = dispatch_api_request(
+            &agent.state,
+            "GET",
+            &format!("/api/agent/entries?ids={id2},888888&format=jsonl"),
+            None,
+        )
+        .await
+        .unwrap();
+        let first_jsonl: Value = serde_json::from_str(
+            get_jsonl_http["jsonl"]
+                .as_str()
+                .unwrap()
+                .lines()
+                .next()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(first_jsonl["not_found"], json!(["888888"]));
+
+        // Invalid format rejected with 400
+        let bad_fmt =
+            dispatch_api_request(&agent.state, "GET", "/api/agent/entries?format=xml", None)
+                .await
+                .unwrap_err();
+        assert_eq!(bad_fmt.0, 400);
+
+        let _ = std::fs::remove_dir_all(&base_path);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn test_readonly_sandbox_mount_and_missing_unwritable_diagnostics() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let base_path = create_temp_dir("readonly_sandbox_hardening");
+        let data_dir = base_path.join("RSS-DecisionRanking4Science");
+        let export_out_dir = base_path.join("writable_out");
+        std::fs::create_dir_all(&export_out_dir).unwrap();
+
+        // 1. Seed a real WAL database with feeds, rules, custom ranking, active + old-archived entries
+        let (id_active, id_archived) = {
+            let api = AgentAPI::new(Some(data_dir.clone()), false).unwrap();
+            let f = api
+                .db
+                .create_feed_with_tags(
+                    "Nature Neuroscience",
+                    "https://www.nature.com/neuro.rss",
+                    "Neuroscience",
+                    &["neuro".to_string()],
+                    true,
+                )
+                .unwrap();
+            let fid = f["id"].as_i64().unwrap();
+            let q = api
+                .db
+                .create_query(
+                    "Plasticity Keyword",
+                    "text_title_abstract",
+                    "plasticity",
+                    &json!({}),
+                    2.0,
+                    true,
+                )
+                .unwrap();
+            let qid = q["id"].as_i64().unwrap();
+            api.db.create_ranking("Plasticity Tab", &[qid]).unwrap();
+
+            let inserted = api
+                .db
+                .insert_new_entries(&[
+                    json!({
+                        "entry_uid": "a1111111111111111111111111111111",
+                        "feed_id": fid,
+                        "journal_title": "Nature Neuroscience",
+                        "title": "Synaptic plasticity in cortical circuits",
+                        "link": "https://example.org/p1",
+                        "authors": "J. Doe",
+                        "published_at": "2026-12-01",
+                        "summary": "Investigates synaptic plasticity."
+                    }),
+                    json!({
+                        "entry_uid": "b2222222222222222222222222222222",
+                        "feed_id": fid,
+                        "journal_title": "Nature Neuroscience",
+                        "title": "Old archived paper older than 30 days",
+                        "link": "https://example.org/p2",
+                        "authors": "M. Roe",
+                        "published_at": "2026-09-01",
+                        "summary": "Archived months ago."
+                    }),
+                ])
+                .unwrap();
+            let id_act = inserted[0]["id"].as_i64().unwrap();
+            let id_arch = inserted[1]["id"].as_i64().unwrap();
+            api.db.set_entry_status(id_arch, "archived").unwrap();
+            api.db
+                .update_entry_timestamps_for_test(
+                    id_arch,
+                    Some("2026-09-01T00:00:00+00:00"),
+                    "2026-09-01T00:00:00+00:00",
+                )
+                .unwrap();
+            (id_act, id_arch)
+        };
+
+        let db_path = data_dir.join("rss_ranking.db");
+        assert!(db_path.is_file());
+
+        // Helper to lock/unlock permissions recursively for cleanup & sub-cases
+        let set_tree_readonly = |dir: &std::path::Path, ro: bool| {
+            if ro {
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_file() {
+                            let _ = std::fs::set_permissions(
+                                &p,
+                                std::fs::Permissions::from_mode(0o444),
+                            );
+                        }
+                    }
+                }
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555));
+            } else {
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755));
+                if let Ok(rd) = std::fs::read_dir(dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        if p.is_file() {
+                            let _ = std::fs::set_permissions(
+                                &p,
+                                std::fs::Permissions::from_mode(0o644),
+                            );
+                        }
+                    }
+                }
+            }
+        };
+
+        // --- Sub-case A: Cleanly closed WAL DB (no -wal/-shm) on read-only 0555 directory ---
+        set_tree_readonly(&data_dir, true);
+
+        // A1. `workspace status` succeeds without opening SQLite and reports exact read/write flags
+        let ws_cli = CliArgs::parse_from([
+            "rss-dr4s",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "workspace",
+            "status",
+        ]);
+        let ws_res = execute_cli_resource(ws_cli.resource.unwrap(), ws_cli.data_dir)
+            .await
+            .unwrap();
+        assert_eq!(ws_res["db_path"], db_path.to_string_lossy().as_ref());
+        assert_eq!(ws_res["data_dir_exists"], true);
+        assert_eq!(ws_res["data_dir_writable"], false);
+        assert_eq!(ws_res["db_exists"], true);
+        assert_eq!(ws_res["db_readable"], true);
+        assert_eq!(ws_res["db_writable"], false);
+
+        // A2. Read-only CLI commands ALL succeed on the read-only WAL database!
+        let list_cli = CliArgs::parse_from([
+            "rss-dr4s",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "entries",
+            "list",
+            "--ranking",
+            "Plasticity Tab",
+            "--format",
+            "markdown",
+        ]);
+        let list_res = execute_cli_resource(list_cli.resource.unwrap(), list_cli.data_dir)
+            .await
+            .unwrap();
+        assert_eq!(list_res["returned_count"], 1);
+        assert!(list_res["__raw_stdout__"]
+            .as_str()
+            .unwrap()
+            .contains("Synaptic plasticity in cortical circuits"));
+
+        // `entries list --status archived` also succeeds (prune_old_archived_entries fails gracefully in RO mode)
+        let arch_list_cli = CliArgs::parse_from([
+            "rss-dr4s",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "entries",
+            "list",
+            "--status",
+            "archived",
+        ]);
+        let arch_list_res =
+            execute_cli_resource(arch_list_cli.resource.unwrap(), arch_list_cli.data_dir)
+                .await
+                .unwrap();
+        assert_eq!(arch_list_res["returned_count"], 1);
+
+        // `entries get` succeeds
+        let get_cli = CliArgs::parse_from([
+            "rss-dr4s",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "entries",
+            "get",
+            "--ids",
+            &id_active.to_string(),
+            &id_archived.to_string(),
+        ]);
+        let get_res = execute_cli_resource(get_cli.resource.unwrap(), get_cli.data_dir)
+            .await
+            .unwrap();
+        assert_eq!(get_res["returned_count"], 2);
+
+        // `feeds list`, `queries list`, `rankings list`, `providers list` succeed
+        for subcmd in [
+            vec!["feeds", "list"],
+            vec!["queries", "list"],
+            vec!["rankings", "list"],
+            vec!["providers", "list"],
+            vec!["entries", "archive", "--all", "--dry-run"],
+            vec!["config", "export", "--stdout"],
+        ] {
+            let mut argv = vec!["rss-dr4s", "--data-dir", data_dir.to_str().unwrap()];
+            argv.extend(subcmd.iter().copied());
+            let parsed = CliArgs::parse_from(argv);
+            let out = execute_cli_resource(parsed.resource.unwrap(), parsed.data_dir)
+                .await
+                .unwrap_or_else(|e| panic!("Read-only subcommand {subcmd:?} failed: {e}"));
+            assert!(out.is_object());
+        }
+
+        // `config export --file <writable_path>` and `config import --dry-run` succeed
+        let exported_toml = export_out_dir.join("exported.toml");
+        let exp_cli = CliArgs::parse_from([
+            "rss-dr4s",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "config",
+            "export",
+            "--file",
+            exported_toml.to_str().unwrap(),
+        ]);
+        execute_cli_resource(exp_cli.resource.unwrap(), exp_cli.data_dir)
+            .await
+            .unwrap();
+        assert!(exported_toml.is_file());
+
+        let imp_dry_cli = CliArgs::parse_from([
+            "rss-dr4s",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "config",
+            "import",
+            "--file",
+            exported_toml.to_str().unwrap(),
+            "--dry-run",
+        ]);
+        let imp_dry_res = execute_cli_resource(imp_dry_cli.resource.unwrap(), imp_dry_cli.data_dir)
+            .await
+            .unwrap();
+        assert_eq!(imp_dry_res["dry_run"], true);
+
+        // A3. Mutating command (`refresh`) on read-only mount fails with clear path + sandbox diagnostics
+        //     and NEVER deletes or corrupts `rss_ranking.db`!
+        let ref_cli = CliArgs::parse_from([
+            "rss-dr4s",
+            "--data-dir",
+            data_dir.to_str().unwrap(),
+            "refresh",
+            "--format",
+            "markdown",
+        ]);
+        let ref_err = execute_cli_resource(ref_cli.resource.unwrap(), ref_cli.data_dir)
+            .await
+            .unwrap_err();
+        assert!(
+            ref_err.contains(db_path.to_str().unwrap()),
+            "Error must identify exact db_path, got: {ref_err}"
+        );
+        assert!(
+            ref_err.to_lowercase().contains("read-only"),
+            "Error must explain read-only condition, got: {ref_err}"
+        );
+        assert!(db_path.is_file(), "Read-only DB must remain untouched!");
+
+        // --- Sub-case B: Uncheckpointed `-wal` WITHOUT `-shm` on read-only 0555 directory ---
+        set_tree_readonly(&data_dir, false);
+        {
+            let raw_conn = crate::sqlite_conn::SqliteConn::open(&db_path).unwrap();
+            raw_conn
+                .execute_batch("PRAGMA wal_autocheckpoint=0;")
+                .unwrap();
+            raw_conn
+                .execute(
+                    "INSERT INTO entries (entry_uid, journal_title, title, status, created_at) VALUES ('wal_only_uid_999', 'Cell', 'Uncheckpointed WAL Paper', 'active', '2026-12-04T12:00:00+00:00')",
+                    &[],
+                )
+                .unwrap();
+            // Copy db + wal while connection is still open (so WAL is uncheckpointed), then omit -shm!
+            let wal_ro_dir = base_path.join("wal_without_shm_ro");
+            std::fs::create_dir_all(&wal_ro_dir).unwrap();
+            std::fs::copy(&db_path, wal_ro_dir.join("rss_ranking.db")).unwrap();
+            let src_wal = PathBuf::from(format!("{}-wal", db_path.display()));
+            assert!(src_wal.is_file() && std::fs::metadata(&src_wal).unwrap().len() > 0);
+            std::fs::copy(&src_wal, wal_ro_dir.join("rss_ranking.db-wal")).unwrap();
+            set_tree_readonly(&wal_ro_dir, true);
+
+            let wal_list_cli = CliArgs::parse_from([
+                "rss-dr4s",
+                "--data-dir",
+                wal_ro_dir.to_str().unwrap(),
+                "entries",
+                "list",
+            ]);
+            let wal_list_res =
+                execute_cli_resource(wal_list_cli.resource.unwrap(), wal_list_cli.data_dir)
+                    .await
+                    .unwrap();
+            // Must include BOTH the checkpointed paper AND the uncheckpointed WAL paper!
+            assert_eq!(wal_list_res["returned_count"], 2);
+            let titles: Vec<&str> = wal_list_res["entries"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|e| e["title"].as_str())
+                .collect();
+            assert!(titles.contains(&"Uncheckpointed WAL Paper"));
+
+            set_tree_readonly(&wal_ro_dir, false);
+        }
+
+        // --- Sub-case C: Missing data_dir inside an unwritable parent sandbox mount ---
+        let locked_home = base_path.join("locked_home");
+        std::fs::create_dir_all(&locked_home).unwrap();
+        std::fs::set_permissions(&locked_home, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let unreachable_data_dir = locked_home.join("RSS-DecisionRanking4Science");
+
+        // C1. `workspace status` still succeeds!
+        let ws_missing_cli = CliArgs::parse_from([
+            "rss-dr4s",
+            "--data-dir",
+            unreachable_data_dir.to_str().unwrap(),
+            "workspace",
+            "status",
+        ]);
+        let ws_missing =
+            execute_cli_resource(ws_missing_cli.resource.unwrap(), ws_missing_cli.data_dir)
+                .await
+                .unwrap();
+        assert_eq!(ws_missing["data_dir_exists"], false);
+        assert_eq!(ws_missing["data_dir_writable"], false);
+        assert_eq!(ws_missing["db_exists"], false);
+
+        // C2. `refresh` and `entries list` on missing unwritable path report full path + sandbox hint
+        let missing_db_expected = unreachable_data_dir.join("rss_ranking.db");
+        for args_vec in [
+            vec![
+                "rss-dr4s",
+                "--data-dir",
+                unreachable_data_dir.to_str().unwrap(),
+                "refresh",
+                "--format",
+                "markdown",
+            ],
+            vec![
+                "rss-dr4s",
+                "--data-dir",
+                unreachable_data_dir.to_str().unwrap(),
+                "entries",
+                "list",
+            ],
+        ] {
+            let parsed = CliArgs::parse_from(args_vec.clone());
+            let err_msg = execute_cli_resource(parsed.resource.unwrap(), parsed.data_dir)
+                .await
+                .unwrap_err();
+            assert!(
+                err_msg.contains(missing_db_expected.to_str().unwrap()),
+                "Error for {args_vec:?} must name resolved db path, got: {err_msg}"
+            );
+            assert!(
+                err_msg.contains("sandbox") || err_msg.contains("--data-dir"),
+                "Error for {args_vec:?} must include sandbox/data-dir guidance, got: {err_msg}"
+            );
+        }
+
+        // --- Sub-case D: Read-only DB file (`0444`) inside a writable (`0755`) folder ---
+        // Must NOT write unsolicited skill files on read-only commands, and must report exact db_path +
+        // permission diagnostics on mutating SQL statements!
+        {
+            let rw_dir_ro_db = base_path.join("rw_dir_with_ro_db");
+            std::fs::create_dir_all(&rw_dir_ro_db).unwrap();
+            let target_ro_db = rw_dir_ro_db.join("rss_ranking.db");
+            std::fs::copy(&db_path, &target_ro_db).unwrap();
+            std::fs::set_permissions(&target_ro_db, std::fs::Permissions::from_mode(0o444))
+                .unwrap();
+
+            let ro_list = CliArgs::parse_from([
+                "rss-dr4s",
+                "--data-dir",
+                rw_dir_ro_db.to_str().unwrap(),
+                "entries",
+                "list",
+            ]);
+            let ro_list_res = execute_cli_resource(ro_list.resource.unwrap(), ro_list.data_dir)
+                .await
+                .unwrap();
+            assert_eq!(ro_list_res["returned_count"], 2);
+            // Read-only CLI command must NOT have written AGENTS.md or backups into rw_dir_ro_db
+            assert!(
+                !rw_dir_ro_db.join("AGENTS.md").exists(),
+                "Read-only CLI must not auto-provision files when db_writable is false"
+            );
+
+            // `config export` (with no --file) reads the 0444 DB cleanly via open_readonly and writes rss_ranking_config.toml into the writable 0755 folder!
+            let ro_exp = CliArgs::parse_from([
+                "rss-dr4s",
+                "--data-dir",
+                rw_dir_ro_db.to_str().unwrap(),
+                "config",
+                "export",
+            ]);
+            let ro_exp_res = execute_cli_resource(ro_exp.resource.unwrap(), ro_exp.data_dir)
+                .await
+                .unwrap();
+            assert_eq!(ro_exp_res["exported"], true);
+            assert!(rw_dir_ro_db.join("rss_ranking_config.toml").is_file());
+
+            let rw_mut = CliArgs::parse_from([
+                "rss-dr4s",
+                "--data-dir",
+                rw_dir_ro_db.to_str().unwrap(),
+                "feeds",
+                "add",
+                "--url",
+                "https://example.com/feed.rss",
+                "--title",
+                "Example Feed",
+            ]);
+            let rw_mut_err = execute_cli_resource(rw_mut.resource.unwrap(), rw_mut.data_dir)
+                .await
+                .unwrap_err();
+            assert!(
+                rw_mut_err.contains(target_ro_db.to_str().unwrap()),
+                "Mutating SQL error on 0444 DB must name exact db_path, got: {rw_mut_err}"
+            );
+            assert!(
+                rw_mut_err.to_lowercase().contains("read-only"),
+                "Mutating SQL error on 0444 DB must describe read-only file condition, got: {rw_mut_err}"
+            );
+
+            let _ = std::fs::set_permissions(&target_ro_db, std::fs::Permissions::from_mode(0o644));
+        }
+
+        // --- Sub-case E: Legacy v1 SQLite schema (no `rankings` table, no `entry_scores` snapshot columns) on a `0555` mount ---
+        {
+            let leg_ro_dir = base_path.join("legacy_v1_ro");
+            std::fs::create_dir_all(&leg_ro_dir).unwrap();
+            let leg_db_path = leg_ro_dir.join("rss_ranking.db");
+            {
+                let raw_c = crate::sqlite_conn::SqliteConn::open(&leg_db_path).unwrap();
+                raw_c
+                    .execute_batch(
+                        r#"
+                        CREATE TABLE settings (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+                        INSERT INTO settings (key, value) VALUES ('ai_provider', 'openrouter');
+                        CREATE TABLE feeds (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            title TEXT NOT NULL,
+                            url TEXT NOT NULL UNIQUE,
+                            category TEXT NOT NULL DEFAULT 'General',
+                            enabled INTEGER NOT NULL DEFAULT 1,
+                            last_fetched_at TEXT,
+                            last_error TEXT,
+                            created_at TEXT NOT NULL
+                        );
+                        INSERT INTO feeds (title, url, category, enabled, created_at)
+                        VALUES ('Nature', 'https://www.nature.com/nature.rss', 'General', 1, '2026-01-01T00:00:00Z');
+                        CREATE TABLE queries (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            name TEXT NOT NULL,
+                            query_type TEXT NOT NULL CHECK (query_type IN ('noul', 'score')),
+                            instructions TEXT NOT NULL,
+                            criteria_json TEXT NOT NULL DEFAULT '{}',
+                            weight REAL NOT NULL DEFAULT 1.0,
+                            enabled INTEGER NOT NULL DEFAULT 1,
+                            created_at TEXT NOT NULL
+                        );
+                        INSERT INTO queries (name, query_type, instructions, criteria_json, weight, enabled, created_at)
+                        VALUES ('AI Focus', 'noul', 'Is this AI?', '{}', 1.5, 1, '2026-01-01T00:00:00Z');
+                        CREATE TABLE entries (
+                            id INTEGER PRIMARY KEY AUTOINCREMENT,
+                            entry_uid TEXT NOT NULL UNIQUE,
+                            feed_id INTEGER,
+                            journal_title TEXT NOT NULL DEFAULT '',
+                            title TEXT NOT NULL,
+                            link TEXT NOT NULL DEFAULT '',
+                            authors TEXT NOT NULL DEFAULT '',
+                            published_at TEXT NOT NULL DEFAULT '',
+                            summary TEXT NOT NULL DEFAULT '',
+                            status TEXT NOT NULL DEFAULT 'active',
+                            archived_at TEXT,
+                            evaluated_at TEXT,
+                            created_at TEXT NOT NULL
+                        );
+                        INSERT INTO entries (entry_uid, feed_id, journal_title, title, status, created_at)
+                        VALUES ('uid_legacy_v1_paper', 1, 'Nature', 'Legacy v1 Paper on Read-Only Mount', 'active', '2026-01-01T00:00:00Z');
+                        CREATE TABLE entry_scores (
+                            entry_id INTEGER NOT NULL,
+                            query_id INTEGER NOT NULL,
+                            normalized_score REAL NOT NULL,
+                            raw_response_json TEXT NOT NULL DEFAULT '{}',
+                            evaluated_at TEXT NOT NULL,
+                            PRIMARY KEY (entry_id, query_id)
+                        );
+                        INSERT INTO entry_scores (entry_id, query_id, normalized_score, evaluated_at)
+                        VALUES (1, 1, 0.8, '2026-01-01T00:00:00Z');
+                        "#,
+                    )
+                    .unwrap();
+            }
+            set_tree_readonly(&leg_ro_dir, true);
+
+            for subcmd in [
+                vec!["entries", "list", "--format", "markdown"],
+                vec!["entries", "get", "--ids", "1"],
+                vec!["rankings", "list"],
+                vec!["feeds", "list"],
+                vec!["queries", "list"],
+                vec!["config", "export", "--stdout"],
+            ] {
+                let mut argv = vec!["rss-dr4s", "--data-dir", leg_ro_dir.to_str().unwrap()];
+                argv.extend(subcmd.iter().copied());
+                let parsed = CliArgs::parse_from(argv);
+                let res = execute_cli_resource(parsed.resource.unwrap(), parsed.data_dir)
+                    .await
+                    .unwrap_or_else(|e| {
+                        panic!("Legacy v1 read-only subcommand {subcmd:?} failed: {e}")
+                    });
+                if subcmd[0] == "entries" && subcmd[1] == "list" {
+                    assert_eq!(res["returned_count"], 1);
+                    assert!(res["__raw_stdout__"]
+                        .as_str()
+                        .unwrap()
+                        .contains("Legacy v1 Paper on Read-Only Mount"));
+                }
+            }
+
+            set_tree_readonly(&leg_ro_dir, false);
+        }
+
+        let _ = std::fs::set_permissions(&locked_home, std::fs::Permissions::from_mode(0o755));
         let _ = std::fs::remove_dir_all(&base_path);
     }
 }

@@ -15,7 +15,7 @@ The idea behind **RSS-DecisionRanking4Science** is simple:
 3. Run a completely transparent set of queries on each abstract. Those can be classic filters (searching for specific authors or words) or **based on a decision model such as Jev** (this is the non-free part).
 4. Display the papers in ranked order, with a detailed breakdown of the ranking score.
 5. Allow for multiple ranking profiles.
-6. Includes Skills and APIs that allow to add RSS feeds and define rules in natural language with your favorite AI agent (🤖 very experimental!)
+6. Includes Skills and APIs that allow your favorite AI agent to refresh & rank feeds (via a lightweight password pop-up), retrieve & discuss papers, archive items, add RSS feeds, and define rules in natural language (🤖 very experimental!)
 
 *This work was supported in part by complimentary access to Google Antigravity and Gemini 4 Carbon to accelerate scientific workflows. I thank the Antigravity team for their generosity.*
 
@@ -39,7 +39,7 @@ flowchart LR
 - **[Feeds, Tags & Abstract Enrichment](feeds-and-enrichment.md)** — Manage journal feeds, filter by journal badges (`above / total`), and see how missing or truncated publisher standfirsts are automatically upgraded to full abstracts.
 - **[Queries & Scoring](queries-and-scoring.md)** — Complete syntax guide and examples for Author List queries, Title/Abstract wildcards, Decision-Model `noul` & `score` rubrics, negative penalties, and the Individual Query Tester.
 - **[Multi-Ranking Tabs & Archive](rankings-and-archive.md)** — Customize or rename **Default Ranking**, create specialized ranking tabs (`+`) for distinct research subfields with zero extra AI calls, and triage papers into the 30-day Archive.
-- **[AI Agents, CLI & Portable TOML](ai-agents-cli-and-toml.md)** — Control your reader in plain English from Antigravity, Claude Code, Gemini CLI, Cursor, or Codex via `~/RSS-DecisionRanking4Science`, `./rss-dr4s`, and `.toml` configs.
+- **[AI Agents, CLI & Portable TOML](ai-agents-cli-and-toml.md)** — Refresh & rank feeds in the background (via a lightweight OS password pop-up), retrieve ranked items with full abstracts & IDs per ranking tab, archive papers, and manage feeds, rules, and `.toml` configs in plain English from Antigravity, Claude Code, Gemini CLI, Cursor, or Codex.
 
 ---
 
