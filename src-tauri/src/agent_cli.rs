@@ -5,7 +5,9 @@ use crate::database::{Database, DEFAULT_ARCHIVE_RETENTION_DAYS};
 use crate::jev_client::{
     get_provider_spec, list_providers_json, normalize_wire_format, resolve_active_provider_config,
 };
-use crate::password_popup::{unlock_crypto_interactively, PasswordPrompter};
+use crate::password_popup::{
+    unlock_crypto_interactively, PasswordPrompter, SANDBOX_REFRESH_HANDOFF_HINT,
+};
 use crate::skills_provisioner::{expand_tilde, WorkspaceManager};
 use crate::text_query::is_jev_query_type;
 use crate::AppState;
@@ -725,7 +727,7 @@ impl AgentAPI {
             }
         }
 
-        let refresh_summary = match delegated_refresh_summary {
+        let mut refresh_summary = match delegated_refresh_summary {
             Some(s) => s,
             None => {
                 if needs_key {
@@ -751,6 +753,20 @@ impl AgentAPI {
                 res.map_err(|(_code, msg)| msg)?
             }
         };
+
+        if let Some(network_err) = detect_all_feeds_network_failure(&refresh_summary) {
+            return Err(network_err);
+        }
+        if let Some(feeds_failed) = all_feeds_failed_with_network_errors(&refresh_summary) {
+            if let Some(obj) = refresh_summary.as_object_mut() {
+                obj.insert(
+                    "network_warning".to_string(),
+                    json!(format!(
+                        "All {feeds_failed} feed(s) failed due to network/DNS errors; do NOT report 0 new papers. {SANDBOX_REFRESH_HANDOFF_HINT}"
+                    )),
+                );
+            }
+        }
 
         let mut bundle = self.retrieve_ranked_bundle(&opts.list_options)?;
         if let Some(obj) = bundle.as_object_mut() {
@@ -1181,6 +1197,13 @@ pub fn format_agent_bundle_as_markdown(bundle: &Value, refresh_override: Option<
                     "- **Feed Warning (`{}`):** {}\n",
                     fe["title"].as_str().unwrap_or("feed"),
                     fe["error"].as_str().unwrap_or("unknown error")
+                ));
+            }
+            if let Some(warning) = rf["network_warning"].as_str() {
+                out.push_str(&format!("- **Network/Sandbox Warning:** {warning}\n"));
+            } else if let Some(feeds_failed) = all_feeds_failed_with_network_errors(rf) {
+                out.push_str(&format!(
+                    "- **Network/Sandbox Warning:** All {feeds_failed} feed(s) failed due to network/DNS errors; do NOT report 0 new papers. {SANDBOX_REFRESH_HANDOFF_HINT}\n"
                 ));
             }
         }
@@ -2557,42 +2580,7 @@ pub fn run_agent_cli_from_args(args: CliArgs) -> i32 {
         }
         Err(err) => {
             let ws = AppState::resolve_workspace_inspect_only(data_dir_for_diag);
-            let data_dir = ws.get_data_dir();
-            let db_path = ws.get_db_path();
-            let mut err_obj = json!({
-                "error": err,
-                "data_dir": data_dir.to_string_lossy(),
-                "db_path": db_path.to_string_lossy(),
-            });
-            let lower = err.to_lowercase();
-            let is_fs_or_sqlite_err = lower.contains("sqlite")
-                || lower.contains("database")
-                || lower.contains("read-only")
-                || lower.contains("readonly")
-                || lower.contains("permission denied")
-                || lower.contains("failed to create")
-                || lower.contains("failed to write")
-                || lower.contains("failed writing")
-                || lower.contains("inaccessible");
-            if is_fs_or_sqlite_err {
-                if let Some(obj) = err_obj.as_object_mut() {
-                    let st = ws.get_status();
-                    obj.insert("data_dir_exists".to_string(), st["data_dir_exists"].clone());
-                    obj.insert(
-                        "data_dir_writable".to_string(),
-                        st["data_dir_writable"].clone(),
-                    );
-                    obj.insert("db_exists".to_string(), st["db_exists"].clone());
-                    obj.insert("db_readable".to_string(), st["db_readable"].clone());
-                    obj.insert("db_writable".to_string(), st["db_writable"].clone());
-                    obj.insert(
-                        "hint".to_string(),
-                        json!(
-                            "If running inside a sandboxed AI agent where the Data & AI Skills Folder is outside the writable workspace or mounted read-only, run write commands (such as `./rss-dr4s refresh` or `archive`) outside the sandbox, or pass `--data-dir <writable_folder>` (or `RSS_DR4S_DATA_DIR`). Read-only commands (`workspace status`, `entries list`, `entries get`, `feeds list`, `queries list`, `rankings list`) work without write access when `rss_ranking.db` is readable."
-                        ),
-                    );
-                }
-            }
+            let err_obj = build_cli_error_json(&err, &ws);
             eprintln!(
                 "{}",
                 serde_json::to_string_pretty(&err_obj)
@@ -2600,5 +2588,361 @@ pub fn run_agent_cli_from_args(args: CliArgs) -> i32 {
             );
             1
         }
+    }
+}
+
+pub(crate) fn is_network_or_sandbox_feed_error(err: &str) -> bool {
+    let lower = err.to_lowercase();
+    lower.contains("dns")
+        || lower.contains("failed to lookup address")
+        || lower.contains("temporary failure in name resolution")
+        || lower.contains("name or service not known")
+        || lower.contains("nodename nor servname")
+        || lower.contains("no such host")
+        || lower.contains("network is unreachable")
+        || lower.contains("network unreachable")
+        || lower.contains("host is unreachable")
+        || lower.contains("operation not permitted")
+        || lower.contains("permission denied")
+        || lower.contains("connection refused")
+        || lower.contains("connect error")
+        || lower.contains("error sending request")
+        || lower.contains("timed out")
+        || lower.contains("timeout")
+        || lower.contains("proxy")
+}
+
+pub(crate) fn all_feeds_failed_with_network_errors(refresh_summary: &Value) -> Option<u64> {
+    let feeds_fetched = refresh_summary["feeds_fetched"].as_u64().unwrap_or(0);
+    if feeds_fetched == 0 {
+        return None;
+    }
+    let feed_errors = refresh_summary["feed_errors"].as_array()?;
+    if (feed_errors.len() as u64) < feeds_fetched {
+        return None;
+    }
+    let all_network = feed_errors.iter().all(|fe| {
+        fe.get("error")
+            .and_then(|v| v.as_str())
+            .map(is_network_or_sandbox_feed_error)
+            .unwrap_or(false)
+    });
+    if all_network {
+        Some(feeds_fetched)
+    } else {
+        None
+    }
+}
+
+pub(crate) fn detect_all_feeds_network_failure(refresh_summary: &Value) -> Option<String> {
+    let feeds_fetched = all_feeds_failed_with_network_errors(refresh_summary)?;
+    let newly_inserted = refresh_summary["newly_inserted"].as_u64().unwrap_or(0);
+    let abstracts_enriched = refresh_summary["abstracts_enriched"].as_u64().unwrap_or(0);
+    let entries_evaluated = refresh_summary["entries_evaluated"].as_u64().unwrap_or(0);
+    if newly_inserted > 0 || abstracts_enriched > 0 || entries_evaluated > 0 {
+        return None;
+    }
+    let feed_errors = refresh_summary["feed_errors"].as_array()?;
+    let sample_title = feed_errors
+        .first()
+        .and_then(|fe| fe.get("title"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("feed");
+    let sample_err = feed_errors
+        .first()
+        .and_then(|fe| fe.get("error"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("network error");
+
+    Some(format!(
+        "Refresh failed: all {feeds_fetched} enabled RSS feed(s) failed due to network/DNS errors (0 feeds reached; first error: `{sample_title}`: {sample_err}). Do NOT report 0 new papers. {SANDBOX_REFRESH_HANDOFF_HINT}"
+    ))
+}
+
+pub(crate) fn build_cli_error_json(err: &str, ws: &WorkspaceManager) -> Value {
+    let data_dir = ws.get_data_dir();
+    let db_path = ws.get_db_path();
+    let mut err_obj = json!({
+        "error": err,
+        "data_dir": data_dir.to_string_lossy(),
+        "db_path": db_path.to_string_lossy(),
+    });
+    let lower = err.to_lowercase();
+    let is_popup_or_network_sandbox_err = lower.contains("could not open gui password pop-up")
+        || (lower.contains("enabled rss feed(s) failed due to network/dns")
+            && lower.contains("do not report 0 new papers"));
+    let is_fs_or_sqlite_err = !is_popup_or_network_sandbox_err
+        && (lower.contains("sqlite")
+            || lower.contains("database")
+            || lower.contains("read-only")
+            || lower.contains("readonly")
+            || lower.contains("permission denied")
+            || lower.contains("failed to create")
+            || lower.contains("failed to write")
+            || lower.contains("failed writing")
+            || lower.contains("inaccessible"));
+    if is_popup_or_network_sandbox_err {
+        if let Some(obj) = err_obj.as_object_mut() {
+            obj.insert("hint".to_string(), json!(SANDBOX_REFRESH_HANDOFF_HINT));
+        }
+    } else if is_fs_or_sqlite_err {
+        if let Some(obj) = err_obj.as_object_mut() {
+            let st = ws.get_status();
+            obj.insert("data_dir_exists".to_string(), st["data_dir_exists"].clone());
+            obj.insert(
+                "data_dir_writable".to_string(),
+                st["data_dir_writable"].clone(),
+            );
+            obj.insert("db_exists".to_string(), st["db_exists"].clone());
+            obj.insert("db_readable".to_string(), st["db_readable"].clone());
+            obj.insert("db_writable".to_string(), st["db_writable"].clone());
+            obj.insert(
+                "hint".to_string(),
+                json!(
+                    "If running inside a sandboxed AI agent where the Data & AI Skills Folder is outside the writable workspace or mounted read-only, run write commands (such as `./rss-dr4s refresh` or `archive`) outside the sandbox, or pass `--data-dir <writable_folder>` (or `RSS_DR4S_DATA_DIR`). Read-only commands (`workspace status`, `entries list`, `entries get`, `feeds list`, `queries list`, `rankings list`) work without write access when `rss_ranking.db` is readable."
+                ),
+            );
+        }
+    }
+    err_obj
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_detect_all_feeds_network_failure_and_edge_cases() {
+        // 1. All feeds failed with DNS/network errors and nothing inserted/evaluated -> returns actionable error
+        let all_dns_fail = json!({
+            "feeds_fetched": 2,
+            "newly_inserted": 0,
+            "abstracts_enriched": 0,
+            "entries_evaluated": 0,
+            "feed_errors": [
+                { "feed_id": 1, "title": "Nature Neuroscience", "error": "error sending request for url: dns error: failed to lookup address information: Temporary failure in name resolution" },
+                { "feed_id": 2, "title": "Neuron", "error": "error sending request for url: Operation not permitted (os error 1)" }
+            ]
+        });
+        let err = detect_all_feeds_network_failure(&all_dns_fail)
+            .expect("expected network failure error");
+        assert!(err.contains("all 2 enabled RSS feed(s) failed due to network/DNS errors"));
+        assert!(err.contains("Do NOT report 0 new papers"));
+        assert!(err.contains("Do NOT retry with `--skip-scoring`"));
+        assert!(err.contains("./rss-dr4s refresh"));
+        assert!(err.contains("Update Feeds"));
+        assert!(err.contains("./rss-dr4s entries list --format markdown"));
+
+        // 2. Partial failure (1 of 2 feeds failed) -> None (not an all-feeds outage)
+        let partial_fail = json!({
+            "feeds_fetched": 2,
+            "newly_inserted": 0,
+            "abstracts_enriched": 0,
+            "entries_evaluated": 0,
+            "feed_errors": [
+                { "feed_id": 1, "title": "Nature Neuroscience", "error": "dns error: failed to lookup address information" }
+            ]
+        });
+        assert!(detect_all_feeds_network_failure(&partial_fail).is_none());
+
+        // 3. Non-network HTTP 404 error on all feeds -> None (broken feed URL, not sandbox network block)
+        let http_404 = json!({
+            "feeds_fetched": 1,
+            "newly_inserted": 0,
+            "abstracts_enriched": 0,
+            "entries_evaluated": 0,
+            "feed_errors": [
+                { "feed_id": 1, "title": "Old Feed", "error": "HTTP status 404 Not Found for URL https://example.org/rss" }
+            ]
+        });
+        assert!(detect_all_feeds_network_failure(&http_404).is_none());
+
+        // 4. Score-only refresh (0 feeds fetched) -> None
+        let score_only = json!({
+            "feeds_fetched": 0,
+            "newly_inserted": 0,
+            "abstracts_enriched": 0,
+            "entries_evaluated": 0,
+            "feed_errors": []
+        });
+        assert!(detect_all_feeds_network_failure(&score_only).is_none());
+
+        // 5. All feeds failed with DNS error, but pre-existing entries were evaluated -> returns None,
+        //    and markdown formatter still emits Network/Sandbox Warning with handoff hint.
+        let evaluated_bundle = json!({
+            "status": "active",
+            "ranking": { "id": "default", "name": "Default Ranking", "queries": [] },
+            "available_rankings": [],
+            "total_matching": 0,
+            "returned_count": 0,
+            "counts": { "active_entries": 0, "archived_entries": 0 },
+            "entries": [],
+            "refresh": {
+                "feeds_fetched": 1,
+                "newly_inserted": 0,
+                "skipped_known": 0,
+                "abstracts_enriched": 0,
+                "entries_evaluated": 2,
+                "feed_errors": [
+                    { "feed_id": 1, "title": "Nature", "error": "dns error: Temporary failure in name resolution" }
+                ],
+                "evaluation_errors": []
+            }
+        });
+        assert!(detect_all_feeds_network_failure(&evaluated_bundle["refresh"]).is_none());
+        let md = format_agent_bundle_as_markdown(&evaluated_bundle, None);
+        assert!(md.contains("Network/Sandbox Warning:"));
+        assert!(md.contains("Do NOT retry with `--skip-scoring`"));
+    }
+
+    #[test]
+    fn test_build_cli_error_json_attaches_sandbox_handoff_hint() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rss_dr4s_cli_err_json_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let ws = WorkspaceManager::new(Some(tmp_dir.clone()));
+
+        // 1. GUI popup unavailable (even with "permission denied" in stderr) -> sandbox refresh hint
+        let popup_err = format!(
+            "Could not open GUI password pop-up (zenity display error: Permission denied). {SANDBOX_REFRESH_HANDOFF_HINT}"
+        );
+        let popup_json = build_cli_error_json(&popup_err, &ws);
+        assert_eq!(popup_json["hint"], json!(SANDBOX_REFRESH_HANDOFF_HINT));
+        assert!(popup_json.get("db_writable").is_none());
+
+        // 2. All-feeds network failure (even with "Permission denied" in sample_err) -> sandbox refresh hint
+        let net_err = format!(
+            "Refresh failed: all 3 enabled RSS feed(s) failed due to network/DNS errors (0 feeds reached; first error: `Nature`: Permission denied). Do NOT report 0 new papers. {SANDBOX_REFRESH_HANDOFF_HINT}"
+        );
+        let net_json = build_cli_error_json(&net_err, &ws);
+        assert_eq!(net_json["hint"], json!(SANDBOX_REFRESH_HANDOFF_HINT));
+
+        // 3. SQLite read-only error -> filesystem/SQLite hint + status fields
+        let fs_json =
+            build_cli_error_json("SQLite error: attempt to write a readonly database", &ws);
+        assert!(fs_json["hint"].as_str().unwrap().contains("read-only"));
+        assert!(fs_json.get("db_writable").is_some());
+
+        // 4. Generic validation error -> no hint field
+        let generic_json = build_cli_error_json("Feed ID 99 not found.", &ws);
+        assert!(generic_json.get("hint").is_none());
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[tokio::test]
+    async fn test_refresh_and_rank_fails_loudly_when_all_feeds_fail_with_network_errors() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rss_dr4s_all_feeds_net_fail_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // Reserve an ephemeral port and immediately drop it so connections are refused cleanly.
+        let closed_port = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.local_addr().unwrap().port()
+        };
+
+        let mut agent = AgentAPI::new(Some(tmp_dir.clone()), false).unwrap();
+        agent.delegate_base_url = None;
+        agent
+            .db
+            .upsert_feed(
+                "Unreachable Feed",
+                &format!("http://127.0.0.1:{closed_port}/feed.rss"),
+                Some("Neuroscience"),
+                None,
+                Some(true),
+            )
+            .unwrap();
+
+        let err = agent
+            .refresh_and_rank(
+                &RefreshCliOptions {
+                    skip_scoring: true,
+                    ..Default::default()
+                },
+                None,
+            )
+            .await
+            .unwrap_err();
+
+        assert!(err.contains("all 1 enabled RSS feed(s) failed due to network/DNS errors"));
+        assert!(err.contains("Do NOT report 0 new papers"));
+        assert!(err.contains("Do NOT retry with `--skip-scoring`"));
+        assert!(err.contains("./rss-dr4s entries list --format markdown"));
+
+        // Simulate a pre-existing active entry missing its local text-query score (e.g., before
+        // backfill): all feeds still fail with network errors, while local scoring succeeds
+        // (`entries_evaluated == 1`). Refresh should succeed AND attach `refresh.network_warning`
+        // for both JSON and Markdown callers.
+        for q in agent.db.list_queries(false).unwrap() {
+            if let Some(qid) = q.get("id").and_then(|v| v.as_i64()) {
+                agent.db.delete_query(qid).unwrap();
+            }
+        }
+        agent
+            .db
+            .upsert_query(
+                Some("Local Plasticity Rule"),
+                Some("text_title_abstract"),
+                Some("plasticity"),
+                None,
+                Some(1.0),
+                Some(true),
+                None,
+            )
+            .unwrap();
+        let feed_id = agent.db.list_feeds().unwrap()[0]["id"].as_i64().unwrap();
+        agent
+            .db
+            .insert_new_entries(&[json!({
+                "entry_uid": "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4",
+                "feed_id": feed_id,
+                "title": "Synaptic plasticity in spiking networks",
+                "link": "https://example.org/paper-1",
+                "authors": "Jane Doe",
+                "published_at": "2026-01-01 00:00 UTC",
+                "summary": "We study synaptic plasticity in spiking neural networks.",
+                "abstract_source": "rss",
+                "enricher_version": crate::database::CURRENT_ENRICHER_VERSION,
+                "doi": ""
+            })])
+            .unwrap();
+        {
+            let conn = crate::sqlite_conn::SqliteConn::open(&agent.db.get_db_path()).unwrap();
+            conn.execute_batch("DELETE FROM entry_scores;").unwrap();
+        }
+
+        let bundle = agent
+            .refresh_and_rank(&RefreshCliOptions::default(), None)
+            .await
+            .unwrap();
+
+        assert_eq!(bundle["refresh"]["feeds_fetched"], 1);
+        assert_eq!(bundle["refresh"]["entries_evaluated"], 1);
+        let warning = bundle["refresh"]["network_warning"]
+            .as_str()
+            .expect("expected refresh.network_warning in JSON bundle");
+        assert!(warning.contains("do NOT report 0 new papers"));
+        assert!(warning.contains("Do NOT retry with `--skip-scoring`"));
+
+        let md = format_agent_bundle_as_markdown(&bundle, None);
+        assert!(md.contains("Network/Sandbox Warning:"));
+        assert!(md.contains("Do NOT retry with `--skip-scoring`"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }

@@ -54,6 +54,17 @@ Because `rss_ranking.db` runs in **SQLite WAL mode** (with a 5-second `busy_time
   - Read-only commands (`workspace status`, `entries list`, `entries get`, `feeds list`, `queries list`, `rankings list`, `providers list`, `config export`) work even on read-only sandbox mounts, while write commands report the exact resolved `db_path` and sandbox hint if blocked.
   - Outbound requests automatically honor `HTTP_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` / `NO_PROXY` and custom TLS CA bundles (`SSL_CERT_FILE`, `CURL_CA_BUNDLE`, `REQUESTS_CA_BUNDLE`, `NODE_EXTRA_CA_CERTS`, `SSL_CERT_DIR`, `~/.curlrc`).
 
+### Agent-Specific Sandbox & Permission Notes
+
+`./rss-dr4s refresh` needs both **GUI display access** (to show the native OS password pop-up when `secrets.enc` is locked) and **outbound network access** (to fetch RSS feeds, enrich abstracts, and call your Decision-Model API). All local commands (`entries list`, `entries get`, `entries archive`, `feeds list`, `queries`, `rankings`, `config export`) run entirely offline against `rss_ranking.db`.
+
+- **Universal Fallback (Works in Every Agent, Even Strict Sandboxes):** If an agent's sandbox blocks the password pop-up or outbound network, run `./rss-dr4s refresh` in your own terminal (or click **Update Feeds** in the desktop app) and reply when done—then ask the agent to run `./rss-dr4s entries list --format markdown` to read and triage the updated list. If the desktop app is already open and unlocked on `127.0.0.1:8765`, agents with loopback access automatically delegate to it without showing a second password pop-up.
+- **OpenAI Codex CLI:** The default workspace sandbox blocks outbound network/DNS and GUI display sockets. Either adjust permissions with `/permissions` (or approve unsandboxed execution when prompted) so `./rss-dr4s refresh` can reach the display and network, or use the terminal / desktop-app handoff above and let Codex read via `./rss-dr4s entries list --format markdown`.
+- **Claude Code:** Approve unsandboxed host execution when Claude Code requests permission to run `./rss-dr4s refresh` outside the sandbox (or allow it in your shell permissions), or refresh in your terminal / desktop app first.
+- **Antigravity:** Approve the unsandboxed command prompt (`BypassSandbox`) when running `./rss-dr4s refresh` so the OS password pop-up and HTTPS calls are allowed, or use the terminal / desktop-app handoff.
+- **Gemini CLI:** Open Gemini CLI inside `~/RSS-DecisionRanking4Science` and allow host execution (bypass/disable the command sandbox for `./rss-dr4s refresh`) so display and network access are available, or refresh in your terminal / desktop app first.
+- **Cursor:** Approve host (non-sandboxed) terminal execution when the agent runs `./rss-dr4s refresh`, or run `./rss-dr4s refresh` directly in Cursor's integrated terminal / the desktop app and let the agent inspect `./rss-dr4s entries list --format markdown`.
+
 ---
 
 ## 2. Local CLI Reference (`./rss-dr4s`)

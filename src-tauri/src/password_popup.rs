@@ -14,6 +14,8 @@ use std::process::{Command, Stdio};
 
 pub const MAX_PASSWORD_ATTEMPTS: usize = 3;
 
+pub const SANDBOX_REFRESH_HANDOFF_HINT: &str = "Do NOT retry with `--skip-scoring` (sandboxed environments usually block outbound network/DNS too, and `--skip-scoring` skips AI Decision-Model scoring). Instead, either: (1) re-run `./rss-dr4s refresh` outside the sandbox / with escalated permissions (allowing GUI display and outbound network access), OR (2) ask the user to run `./rss-dr4s refresh` in their own terminal (or click \"Update Feeds\" in the RSS-DecisionRanking4Science desktop app) and reply when done, then run `./rss-dr4s entries list --format markdown` to read the updated ranked list.";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PopupOutcome {
     Submitted(String),
@@ -831,7 +833,7 @@ pub fn unlock_crypto_interactively(
                     }
                 }
                 return Err(format!(
-                    "Could not open GUI password pop-up ({gui_reason}). If running from a sandboxed AI agent, execute `./rss-dr4s refresh` outside the sandbox (with GUI display & network access) so the password pop-up can appear."
+                    "Could not open GUI password pop-up ({gui_reason}). {SANDBOX_REFRESH_HANDOFF_HINT}"
                 ));
             }
         }
@@ -985,5 +987,45 @@ mod tests {
         assert!(!WINDOWS_PS_SCRIPT.contains("Unlock & Refresh"));
         assert!(!LINUX_WISH_TCL_SCRIPT.contains("Unlock & Refresh"));
         assert!(!MACOS_APPLESCRIPT.contains("Unlock & Refresh"));
+    }
+
+    #[test]
+    fn test_unavailable_popup_error_includes_sandbox_handoff_hint() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "rss_dr4s_popup_hint_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let crypto = CryptoStore::new(tmp_dir.join("secrets.enc"));
+        crypto
+            .save_api_key_for_provider(Some("openrouter"), "sk-test-1234", "secret-pass")
+            .unwrap();
+        crypto.lock();
+
+        let err = unlock_crypto_interactively(
+            &crypto,
+            "OpenRouter",
+            "typesafe/jev-1.14",
+            None,
+            false,
+            Some(&|_att, _title, _prompt| {
+                PopupOutcome::Unavailable(
+                    "zenity display error: Failed to open display".to_string(),
+                )
+            }),
+        )
+        .unwrap_err();
+
+        assert!(err.contains("Could not open GUI password pop-up"));
+        assert!(err.contains("Do NOT retry with `--skip-scoring`"));
+        assert!(err.contains("./rss-dr4s refresh"));
+        assert!(err.contains("Update Feeds"));
+        assert!(err.contains("./rss-dr4s entries list --format markdown"));
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
     }
 }
