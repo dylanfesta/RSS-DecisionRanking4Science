@@ -3185,7 +3185,7 @@ dependencies = [
 
 [[package]]
 name = "rss-decisionranking4science"
-version = "0.2.0-alpha.3"
+version = "0.2.0-alpha.4"
 dependencies = [
  "aes-gcm",
  "axum",
